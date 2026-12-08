@@ -1,0 +1,36 @@
+{
+  "schema_version": "0.1",
+  "name": "order-service",
+  "version": "1.0.0",
+  "description": "Authoritative order state provider.",
+  "messages": [
+    {
+      "name": "CreateOrder",
+      "semantic_key": "order.create",
+      "direction": "provide",
+      "idempotent": true,
+      "side_effects": "write",
+      "side_effect_scopes": ["order"],
+      "failure_semantics": "retryable",
+      "timing": {
+        "expected_max_seconds": 5,
+        "min_response_seconds": 1
+      },
+      "preconditions": ["caller is authenticated"],
+      "postconditions": ["exactly one order exists"]
+    },
+    {
+      "name": "GetOrder",
+      "semantic_key": "order.get",
+      "direction": "provide",
+      "idempotent": true,
+      "side_effects": "read",
+      "side_effect_scopes": ["order"],
+      "failure_semantics": "terminal",
+      "timing": {
+        "expected_max_seconds": 2,
+        "min_response_seconds": 0
+      }
+    }
+  ]
+}

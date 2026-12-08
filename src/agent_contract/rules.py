@@ -1,0 +1,370 @@
+"""The compatibility rule engine.
+
+Rules run in a fixed order (see :data:`RULES`); every rule produces ``error``
+findings.  Unmatched semantic keys are reported as ``warning`` findings, which
+do not make a connection incompatible.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+from .matching import MatchResult
+from .model import (
+    SEVERITY_ERROR,
+    SEVERITY_WARNING,
+    WRITE_SIDE_EFFECTS,
+    AgentContract,
+    MatchedMessagePair,
+    MessageSpec,
+)
+from .schema import SCOPE_PATTERN
+
+
+@dataclass(frozen=True)
+class RuleSpec:
+    """Machine- and human-readable documentation for one rule."""
+
+    rule_id: str
+    title: str
+    severity: str
+    summary: str
+    rationale: str
+    detection: str
+    example: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "id": self.rule_id,
+            "title": self.title,
+            "severity": self.severity,
+            "summary": self.summary,
+            "rationale": self.rationale,
+            "detection": self.detection,
+            "example": self.example,
+        }
+
+
+@dataclass(frozen=True)
+class Location:
+    """A JSON Pointer into one side of a check."""
+
+    contract: str
+    pointer: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {"contract": self.contract, "pointer": self.pointer}
+
+
+@dataclass(frozen=True)
+class Finding:
+    """One rule or warning result, ready for JSON or terminal rendering."""
+
+    rule: str
+    severity: str
+    semantic_key: str | None
+    message: str
+    locations: tuple[Location, ...]
+    details: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rule": self.rule,
+            "severity": self.severity,
+            "semantic_key": self.semantic_key,
+            "message": self.message,
+            "locations": [location.to_dict() for location in self.locations],
+            "details": self.details,
+        }
+
+
+def _pointer(message: MessageSpec, field: str) -> str:
+    return f"{message.source_path}/{field}"
+
+
+def scope_overlaps(left: str, right: str) -> bool:
+    """Dotted-prefix overlap: ``order`` overlaps ``order.item``, not ``orders``."""
+
+    if not left or not right:
+        return False
+    if not SCOPE_PATTERN.fullmatch(left) or not SCOPE_PATTERN.fullmatch(right):
+        return False
+    return left == right or left.startswith(f"{right}.") or right.startswith(f"{left}.")
+
+
+def overlapping_scope_pairs(
+    provider_scopes: tuple[str, ...], consumer_scopes: tuple[str, ...]
+) -> list[tuple[str, str]]:
+    """All overlapping provider/consumer scope pairs, in declaration order."""
+
+    return [
+        (provider_scope, consumer_scope)
+        for provider_scope in provider_scopes
+        for consumer_scope in consumer_scopes
+        if scope_overlaps(provider_scope, consumer_scope)
+    ]
+
+
+def _idempotency_conflict(pair: MatchedMessagePair) -> Finding | None:
+    provider = pair.provider_message
+    consumer = pair.consumer_message
+    if provider.idempotent == consumer.idempotent:
+        return None
+    return Finding(
+        rule="idempotency_conflict",
+        severity=SEVERITY_ERROR,
+        semantic_key=pair.semantic_key,
+        message=(
+            f"idempotency mismatch on {pair.semantic_key!r}: "
+            f"provider.idempotent={provider.idempotent}, "
+            f"consumer.idempotent={consumer.idempotent}"
+        ),
+        locations=(
+            Location("provider", _pointer(provider, "idempotent")),
+            Location("consumer", _pointer(consumer, "idempotent")),
+        ),
+        details={
+            "provider": provider.idempotent,
+            "consumer": consumer.idempotent,
+        },
+    )
+
+
+def _side_effect_overlap(pair: MatchedMessagePair) -> Finding | None:
+    provider = pair.provider_message
+    consumer = pair.consumer_message
+    read_write = (
+        provider.side_effects == "read" and consumer.side_effects in WRITE_SIDE_EFFECTS
+    ) or (consumer.side_effects == "read" and provider.side_effects in WRITE_SIDE_EFFECTS)
+    if not read_write:
+        return None
+
+    overlap_pairs = overlapping_scope_pairs(
+        provider.side_effect_scopes, consumer.side_effect_scopes
+    )
+    if not overlap_pairs:
+        return None
+
+    return Finding(
+        rule="side_effect_overlap",
+        severity=SEVERITY_ERROR,
+        semantic_key=pair.semantic_key,
+        message=(
+            f"side_effect scope overlap on {pair.semantic_key!r}: "
+            f"provider {provider.side_effects} {list(provider.side_effect_scopes)} "
+            f"vs consumer {consumer.side_effects} "
+            f"{list(consumer.side_effect_scopes)}"
+        ),
+        locations=(
+            Location("provider", _pointer(provider, "side_effect_scopes")),
+            Location("consumer", _pointer(consumer, "side_effect_scopes")),
+        ),
+        details={
+            "provider_side_effects": provider.side_effects,
+            "consumer_side_effects": consumer.side_effects,
+            "provider_scopes": list(provider.side_effect_scopes),
+            "consumer_scopes": list(consumer.side_effect_scopes),
+            "overlapping_scopes": [
+                {"provider": provider_scope, "consumer": consumer_scope}
+                for provider_scope, consumer_scope in overlap_pairs
+            ],
+        },
+    )
+
+
+def _failure_semantics_mismatch(pair: MatchedMessagePair) -> Finding | None:
+    provider = pair.provider_message
+    consumer = pair.consumer_message
+    if {provider.failure_semantics, consumer.failure_semantics} != {
+        "retryable",
+        "terminal",
+    }:
+        return None
+    return Finding(
+        rule="failure_semantics_mismatch",
+        severity=SEVERITY_ERROR,
+        semantic_key=pair.semantic_key,
+        message=(
+            f"failure_semantics mismatch on {pair.semantic_key!r}: "
+            f"provider={provider.failure_semantics}, "
+            f"consumer={consumer.failure_semantics}"
+        ),
+        locations=(
+            Location("provider", _pointer(provider, "failure_semantics")),
+            Location("consumer", _pointer(consumer, "failure_semantics")),
+        ),
+        details={
+            "provider": provider.failure_semantics,
+            "consumer": consumer.failure_semantics,
+        },
+    )
+
+
+def _timeout_assumption_conflict(pair: MatchedMessagePair) -> Finding | None:
+    provider = pair.provider_message
+    consumer = pair.consumer_message
+    consumer_max = consumer.timing.expected_max_seconds
+    provider_min = provider.timing.min_response_seconds
+    if consumer_max is None or provider_min is None:
+        return None
+    if consumer_max >= provider_min:
+        return None
+    return Finding(
+        rule="timeout_assumption_conflict",
+        severity=SEVERITY_ERROR,
+        semantic_key=pair.semantic_key,
+        message=(
+            f"timeout assumption conflict on {pair.semantic_key!r}: "
+            f"consumer accepts at most {consumer_max}s but provider needs "
+            f"at least {provider_min}s"
+        ),
+        locations=(
+            Location("provider", _pointer(provider, "timing/min_response_seconds")),
+            Location("consumer", _pointer(consumer, "timing/expected_max_seconds")),
+        ),
+        details={
+            "provider_min_response_seconds": provider_min,
+            "consumer_expected_max_seconds": consumer_max,
+        },
+    )
+
+
+_CHECKERS: dict[str, Callable[[MatchedMessagePair], Finding | None]] = {
+    "idempotency_conflict": _idempotency_conflict,
+    "side_effect_overlap": _side_effect_overlap,
+    "failure_semantics_mismatch": _failure_semantics_mismatch,
+    "timeout_assumption_conflict": _timeout_assumption_conflict,
+}
+
+RULES: tuple[RuleSpec, ...] = (
+    RuleSpec(
+        rule_id="idempotency_conflict",
+        title="Idempotency contract mismatch",
+        severity=SEVERITY_ERROR,
+        summary=(
+            "Provider and consumer disagree about whether the same semantic "
+            "operation is safe to repeat."
+        ),
+        rationale=(
+            "Retries and failover are only safe when both sides agree on "
+            "idempotency; otherwise a retry can duplicate a real-world effect."
+        ),
+        detection=(
+            "For every matched semantic_key, compare provider.idempotent with "
+            "consumer.idempotent. Any difference is an error."
+        ),
+        example=("provider idempotent=true vs consumer idempotent=false -> idempotency_conflict"),
+    ),
+    RuleSpec(
+        rule_id="side_effect_overlap",
+        title="Read/write resource overlap",
+        severity=SEVERITY_ERROR,
+        summary=(
+            "One side only reads a resource while the other side writes or "
+            "appends to an overlapping resource scope."
+        ),
+        rationale=(
+            "Reading a resource that another participant mutates creates stale "
+            "reads and race conditions that the reader did not agree to."
+        ),
+        detection=(
+            "If one side declares side_effects='read' and the other side declares "
+            "'write' or 'append', compare side_effect_scopes. Equal scopes, or "
+            "dotted prefixes such as order and order.item, overlap."
+        ),
+        example=(
+            "read scope 'order' vs write scope 'order.item' -> overlap; "
+            "'order' vs 'orders' -> no overlap"
+        ),
+    ),
+    RuleSpec(
+        rule_id="failure_semantics_mismatch",
+        title="Retry versus terminal failure semantics",
+        severity=SEVERITY_ERROR,
+        summary=(
+            "One side allows retries while the other side treats the same failure as terminal."
+        ),
+        rationale=(
+            "Retrying a failure that the provider considers terminal can repeat "
+            "non-idempotent work or hide a permanent fault."
+        ),
+        detection=(
+            "For matched messages, report an error when failure_semantics is "
+            "retryable on one side and terminal on the other."
+        ),
+        example=(
+            "provider failure_semantics=retryable vs consumer "
+            "failure_semantics=terminal -> mismatch"
+        ),
+    ),
+    RuleSpec(
+        rule_id="timeout_assumption_conflict",
+        title="Timeout budget below provider minimum",
+        severity=SEVERITY_ERROR,
+        summary=(
+            "The consumer's patience is shorter than the provider's declared minimum response time."
+        ),
+        rationale=(
+            "The consumer will abandon the call before the provider can answer, "
+            "producing false failures, retries and duplicated load."
+        ),
+        detection=(
+            "When both values are present: consumer.timing.expected_max_seconds "
+            "< provider.timing.min_response_seconds is an error."
+        ),
+        example=(
+            "consumer expected_max_seconds=1 vs provider min_response_seconds=2 "
+            "-> timeout_assumption_conflict"
+        ),
+    ),
+)
+
+RULES_BY_ID: dict[str, RuleSpec] = {rule.rule_id: rule for rule in RULES}
+
+
+def explain_rule(rule_id: str) -> RuleSpec | None:
+    """Return the documentation for ``rule_id`` or ``None`` when unknown."""
+
+    return RULES_BY_ID.get(rule_id)
+
+
+def _unmatched_finding(message: MessageSpec, side: str, contract_name: str) -> Finding:
+    return Finding(
+        rule="unmatched_message",
+        severity=SEVERITY_WARNING,
+        semantic_key=message.semantic_key,
+        message=(
+            f"{side} message {message.name!r} ({message.semantic_key!r}) has "
+            f"no {('consumer' if side == 'provider' else 'provider')} counterpart"
+        ),
+        locations=(Location(side, message.source_path),),
+        details={
+            "side": side,
+            "contract": contract_name,
+            "message": message.name,
+            "direction": message.direction,
+        },
+    )
+
+
+def evaluate_rules(
+    provider: AgentContract, consumer: AgentContract, match: MatchResult
+) -> tuple[Finding, ...]:
+    """Run every rule in declared order, then append unmatched warnings."""
+
+    findings: list[Finding] = []
+    for spec in RULES:
+        checker = _CHECKERS[spec.rule_id]
+        for pair in match.pairs:
+            finding = checker(pair)
+            if finding is not None:
+                findings.append(finding)
+
+    for message in match.unmatched_provider:
+        findings.append(_unmatched_finding(message, "provider", provider.name))
+    for message in match.unmatched_consumer:
+        findings.append(_unmatched_finding(message, "consumer", consumer.name))
+
+    return tuple(findings)

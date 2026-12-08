@@ -1,0 +1,33 @@
+{
+  "schema_version": "0.1",
+  "name": "checkout-agent",
+  "version": "2.0.0",
+  "description": "Agent that creates and reads orders.",
+  "messages": [
+    {
+      "name": "CreateOrder",
+      "semantic_key": "order.create",
+      "direction": "consume",
+      "idempotent": true,
+      "side_effects": "write",
+      "side_effect_scopes": ["order"],
+      "failure_semantics": "retryable",
+      "timing": {
+        "expected_max_seconds": 10
+      },
+      "preconditions": ["caller is authenticated"]
+    },
+    {
+      "name": "GetOrder",
+      "semantic_key": "order.get",
+      "direction": "consume",
+      "idempotent": true,
+      "side_effects": "read",
+      "side_effect_scopes": ["order"],
+      "failure_semantics": "terminal",
+      "timing": {
+        "expected_max_seconds": 3
+      }
+    }
+  ]
+}

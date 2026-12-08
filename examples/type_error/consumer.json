@@ -1,0 +1,20 @@
+{
+  "schema_version": "0.1",
+  "name": "buggy-consumer",
+  "version": "0.0.1",
+  "description": "Consumes order.create but declares idempotent as a string.",
+  "messages": [
+    {
+      "name": "CreateOrder",
+      "semantic_key": "order.create",
+      "direction": "consume",
+      "idempotent": "yes",
+      "side_effects": "write",
+      "side_effect_scopes": ["order"],
+      "failure_semantics": "retryable",
+      "timing": {
+        "expected_max_seconds": 5
+      }
+    }
+  ]
+}

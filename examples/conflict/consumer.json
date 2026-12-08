@@ -1,0 +1,56 @@
+{
+  "schema_version": "0.1",
+  "name": "checkout-agent",
+  "version": "2.0.0",
+  "description": "Consumer with one semantic conflict per rule.",
+  "messages": [
+    {
+      "name": "CreateOrder",
+      "semantic_key": "order.create",
+      "direction": "consume",
+      "idempotent": false,
+      "side_effects": "write",
+      "side_effect_scopes": ["order"],
+      "failure_semantics": "retryable",
+      "timing": {
+        "expected_max_seconds": 5
+      }
+    },
+    {
+      "name": "ReserveInventory",
+      "semantic_key": "inventory.reserve",
+      "direction": "consume",
+      "idempotent": true,
+      "side_effects": "write",
+      "side_effect_scopes": ["inventory.item"],
+      "failure_semantics": "retryable",
+      "timing": {
+        "expected_max_seconds": 3
+      }
+    },
+    {
+      "name": "CapturePayment",
+      "semantic_key": "payment.capture",
+      "direction": "consume",
+      "idempotent": true,
+      "side_effects": "write",
+      "side_effect_scopes": ["payment"],
+      "failure_semantics": "terminal",
+      "timing": {
+        "expected_max_seconds": 10
+      }
+    },
+    {
+      "name": "QuoteShipping",
+      "semantic_key": "shipping.quote",
+      "direction": "consume",
+      "idempotent": true,
+      "side_effects": "read",
+      "side_effect_scopes": ["shipping"],
+      "failure_semantics": "terminal",
+      "timing": {
+        "expected_max_seconds": 1
+      }
+    }
+  ]
+}

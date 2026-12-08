@@ -1,0 +1,21 @@
+{
+  "schema_version": "0.1",
+  "name": "order-service",
+  "version": "1.0.0",
+  "description": "A schema-valid provider used by the type-error demo.",
+  "messages": [
+    {
+      "name": "CreateOrder",
+      "semantic_key": "order.create",
+      "direction": "provide",
+      "idempotent": true,
+      "side_effects": "write",
+      "side_effect_scopes": ["order"],
+      "failure_semantics": "retryable",
+      "timing": {
+        "expected_max_seconds": 5,
+        "min_response_seconds": 1
+      }
+    }
+  ]
+}

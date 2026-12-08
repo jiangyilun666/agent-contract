@@ -1,0 +1,60 @@
+{
+  "schema_version": "0.1",
+  "name": "order-service",
+  "version": "1.0.0",
+  "description": "Provider with one conflict per rule.",
+  "messages": [
+    {
+      "name": "CreateOrder",
+      "semantic_key": "order.create",
+      "direction": "provide",
+      "idempotent": true,
+      "side_effects": "write",
+      "side_effect_scopes": ["order"],
+      "failure_semantics": "retryable",
+      "timing": {
+        "expected_max_seconds": 5,
+        "min_response_seconds": 1
+      }
+    },
+    {
+      "name": "ReserveInventory",
+      "semantic_key": "inventory.reserve",
+      "direction": "provide",
+      "idempotent": true,
+      "side_effects": "read",
+      "side_effect_scopes": ["inventory"],
+      "failure_semantics": "retryable",
+      "timing": {
+        "expected_max_seconds": 3,
+        "min_response_seconds": 1
+      }
+    },
+    {
+      "name": "CapturePayment",
+      "semantic_key": "payment.capture",
+      "direction": "provide",
+      "idempotent": true,
+      "side_effects": "write",
+      "side_effect_scopes": ["payment"],
+      "failure_semantics": "retryable",
+      "timing": {
+        "expected_max_seconds": 10,
+        "min_response_seconds": 2
+      }
+    },
+    {
+      "name": "QuoteShipping",
+      "semantic_key": "shipping.quote",
+      "direction": "provide",
+      "idempotent": true,
+      "side_effects": "read",
+      "side_effect_scopes": ["shipping"],
+      "failure_semantics": "terminal",
+      "timing": {
+        "expected_max_seconds": 5,
+        "min_response_seconds": 2
+      }
+    }
+  ]
+}
