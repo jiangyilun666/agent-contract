@@ -1,0 +1,17 @@
+{
+  "schema_version": "0.1",
+  "name": "checkout-agent",
+  "version": "2.0.0",
+  "description": "Consumer guarantees a paid order, which can never satisfy the provider.",
+  "messages": [
+    {
+      "name": "CreateOrder",
+      "semantic_key": "order.create",
+      "direction": "consume",
+      "idempotent": true,
+      "side_effects": "none",
+      "failure_semantics": "retryable",
+      "postconditions": ["order.status == 'paid'"]
+    }
+  ]
+}

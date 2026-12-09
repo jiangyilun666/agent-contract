@@ -16,8 +16,8 @@
         "expected_max_seconds": 5,
         "min_response_seconds": 1
       },
-      "preconditions": ["caller is authenticated"],
-      "postconditions": ["exactly one order exists"]
+      "preconditions": ["caller.authenticated"],
+      "postconditions": ["order.count == 1"]
     },
     {
       "name": "GetOrder",

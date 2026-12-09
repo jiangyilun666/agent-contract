@@ -70,6 +70,7 @@ def test_rule_registry_order_and_explanations() -> None:
         "side_effect_overlap",
         "failure_semantics_mismatch",
         "timeout_assumption_conflict",
+        "logical_contradiction",
     ]
     for rule in RULES:
         explained = explain_rule(rule.rule_id)

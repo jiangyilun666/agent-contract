@@ -47,12 +47,28 @@ def test_type_error_example_is_schema_invalid() -> None:
     assert consumer.issues[0].code == "type"
 
 
+def test_logical_conflict_example_is_detected() -> None:
+    provider = load_contract(EXAMPLES / "logical_conflict" / "provider.json")
+    consumer = load_contract(EXAMPLES / "logical_conflict" / "consumer.json")
+    assert provider.contract is not None
+    assert consumer.contract is not None
+    match = match_contracts(provider.contract, consumer.contract)
+    findings = evaluate_rules(provider.contract, consumer.contract, match)
+    assert [finding.rule for finding in findings] == ["logical_contradiction"]
+    assert findings[0].semantic_key == "order.create"
+    assert findings[0].details["provider_phase"] == "preconditions"
+    assert findings[0].details["consumer_phase"] == "postconditions"
+
+
 def test_all_example_json_files_exist() -> None:
     expected = {
         "conflict/provider.json",
         "conflict/consumer.json",
         "compatible/provider.json",
         "compatible/consumer.json",
+        "logical_conflict/provider.json",
+        "logical_conflict/consumer.json",
+        "mcp/weather-server.json",
         "type_error/provider.json",
         "type_error/consumer.json",
     }

@@ -15,7 +15,7 @@
       "timing": {
         "expected_max_seconds": 10
       },
-      "preconditions": ["caller is authenticated"]
+      "preconditions": ["caller.authenticated"]
     },
     {
       "name": "GetOrder",

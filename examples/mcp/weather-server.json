@@ -1,0 +1,63 @@
+{
+  "serverInfo": {
+    "name": "weather-mcp",
+    "version": "1.2.0",
+    "description": "Reference MCP server used by the V3 adapter demo."
+  },
+  "tools": [
+    {
+      "name": "get_weather",
+      "description": "Return a forecast for a city. Read-only and safe to retry.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "city": {
+            "type": "string",
+            "description": "City name"
+          },
+          "days": {
+            "type": "integer",
+            "description": "Forecast horizon in days"
+          }
+        },
+        "required": ["city"]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "create_alert",
+      "description": "Create a weather alert for a city.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "city": {
+            "type": "string",
+            "description": "City name"
+          },
+          "severity": {
+            "type": "string",
+            "description": "Alert severity"
+          }
+        },
+        "required": ["city", "severity"]
+      },
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false
+      },
+      "x-mcp-annotations": {
+        "semantic_key": "alert.create",
+        "side_effects": "write",
+        "idempotent": false,
+        "failure_semantics": "terminal",
+        "scopes": ["alert"],
+        "preconditions": ["user.role == 'admin'"],
+        "postconditions": ["alert.count >= 1"]
+      }
+    }
+  ]
+}

@@ -11,6 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from .formal import find_contradictions
 from .matching import MatchResult
 from .model import (
     SEVERITY_ERROR,
@@ -20,7 +21,7 @@ from .model import (
     MatchedMessagePair,
     MessageSpec,
 )
-from .schema import SCOPE_PATTERN
+from .scopes import scope_overlaps
 
 
 @dataclass(frozen=True)
@@ -82,16 +83,6 @@ class Finding:
 
 def _pointer(message: MessageSpec, field: str) -> str:
     return f"{message.source_path}/{field}"
-
-
-def scope_overlaps(left: str, right: str) -> bool:
-    """Dotted-prefix overlap: ``order`` overlaps ``order.item``, not ``orders``."""
-
-    if not left or not right:
-        return False
-    if not SCOPE_PATTERN.fullmatch(left) or not SCOPE_PATTERN.fullmatch(right):
-        return False
-    return left == right or left.startswith(f"{right}.") or right.startswith(f"{left}.")
 
 
 def overlapping_scope_pairs(
@@ -319,6 +310,30 @@ RULES: tuple[RuleSpec, ...] = (
             "-> timeout_assumption_conflict"
         ),
     ),
+    RuleSpec(
+        rule_id="logical_contradiction",
+        title="Unsatisfiable precondition/postcondition pair",
+        severity=SEVERITY_ERROR,
+        summary=(
+            "The provider and consumer conditions cannot both be true under the "
+            "same variable bindings."
+        ),
+        rationale=(
+            "A handshake that requires status == 'A' while the other side "
+            "guarantees status == 'B' can never succeed. String comparison misses "
+            "this; the formal checker proves it from the expression ASTs."
+        ),
+        detection=(
+            "Safe expressions are converted to DNF. Provider preconditions are "
+            "compared with consumer preconditions, provider preconditions with "
+            "consumer postconditions, and the two postcondition sets. A pair is "
+            "reported only when its conjunction is provably unsatisfiable."
+        ),
+        example=(
+            "provider precondition status == 'A' vs consumer postcondition "
+            "status == 'B' -> logical_contradiction"
+        ),
+    ),
 )
 
 RULES_BY_ID: dict[str, RuleSpec] = {rule.rule_id: rule for rule in RULES}
@@ -356,6 +371,28 @@ def evaluate_rules(
 
     findings: list[Finding] = []
     for spec in RULES:
+        if spec.rule_id == "logical_contradiction":
+            for contradiction in find_contradictions(provider, consumer, match):
+                findings.append(
+                    Finding(
+                        rule="logical_contradiction",
+                        severity=SEVERITY_ERROR,
+                        semantic_key=contradiction.semantic_key,
+                        message=(
+                            f"logical contradiction on {contradiction.semantic_key!r}: "
+                            f"provider {contradiction.provider_phase} "
+                            f"{contradiction.provider_expression!r} conflicts with "
+                            f"consumer {contradiction.consumer_phase} "
+                            f"{contradiction.consumer_expression!r}"
+                        ),
+                        locations=(
+                            Location("provider", contradiction.provider_pointer),
+                            Location("consumer", contradiction.consumer_pointer),
+                        ),
+                        details=contradiction.to_dict(),
+                    )
+                )
+            continue
         checker = _CHECKERS[spec.rule_id]
         for pair in match.pairs:
             finding = checker(pair)

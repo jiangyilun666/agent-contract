@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
+from .adapters.mcp import MCPAdaptation, MCPAdapterError
 from .loader import LoadedContract, LoadError
 from .matching import MatchResult
 from .model import SCHEMA_VERSION, AgentContract
@@ -193,6 +194,36 @@ def build_check_error_report(
     }
 
 
+def build_adapt_report(
+    adaptation: MCPAdaptation,
+    target: str,
+) -> dict[str, Any]:
+    """Report for a successfully adapted MCP document."""
+
+    return {
+        **_base("adapt-mcp"),
+        "target": target,
+        "status": "ok",
+        "exit_code": 0,
+        "contract": contract_summary(adaptation.contract),
+        "tools": [tool.to_dict() for tool in adaptation.tools],
+    }
+
+
+def build_adapt_error_report(target: str, error: MCPAdapterError) -> dict[str, Any]:
+    """Report for an MCP document that cannot be adapted."""
+
+    return {
+        **_base("adapt-mcp"),
+        "target": target,
+        "status": "error",
+        "exit_code": 2,
+        "contract": None,
+        "tools": [],
+        "error": error.to_dict(),
+    }
+
+
 def build_explain_report(rule_id: str) -> dict[str, Any]:
     """Report for ``explain``; unknown rules still return machine-readable JSON."""
 
@@ -256,6 +287,8 @@ def format_validate(report: dict[str, Any]) -> str:
         f"result: {report['status'].upper()} "
         f"({len(report['errors'])} error(s), exit {report['exit_code']})"
     )
+    if report.get("trace"):
+        lines.append(f"trace: {report['trace']['traceparent']}")
     return "\n".join(lines)
 
 
@@ -293,6 +326,40 @@ def format_check(report: dict[str, Any]) -> str:
         f"({len(report['errors'])} error(s), "
         f"{len(report['warnings'])} warning(s), exit {report['exit_code']})"
     )
+    if report.get("trace"):
+        lines.append(f"trace: {report['trace']['traceparent']}")
+    return "\n".join(lines)
+
+
+def format_adapt(report: dict[str, Any]) -> str:
+    if report["status"] == "error":
+        error = report["error"]
+        return "\n".join(
+            [
+                f"ADAPT ERROR  {report['target']}",
+                f"  [{error['code']}] {error['message']}",
+                f"  at {error['pointer'] or '(root)'}",
+                f"result: ERROR (exit {report['exit_code']})",
+            ]
+        )
+
+    contract = report["contract"]
+    lines = [
+        f"ADAPTED  {report['target']}",
+        f"  contract: {contract['name']}@{contract['version']}",
+        f"  tools: {len(report['tools'])}",
+    ]
+    for tool in report["tools"]:
+        parameter_names = ", ".join(parameter["name"] for parameter in tool["parameters"])
+        lines.append(
+            f"  - {tool['semantic_key']} ({tool['tool_name']}): "
+            f"side_effects={tool['side_effects']}, "
+            f"idempotent={tool['idempotent']}, "
+            f"params=[{parameter_names}]"
+        )
+    if report.get("trace"):
+        lines.append(f"trace: {report['trace']['traceparent']}")
+    lines.append(f"result: OK (exit {report['exit_code']})")
     return "\n".join(lines)
 
 

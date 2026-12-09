@@ -1,459 +1,571 @@
-# agent-contract
+# Agent 互操作信任标准 (Agent Interop Trust Standard)
 
-**Static semantic contract checking for agent-to-agent connections.**
+**agent-contract V3** is a zero-runtime-dependency trust layer for agent-to-agent
+interoperability. It turns "our tool names look similar" into an explicit,
+machine-checkable handshake:
 
-`agent-contract` checks, *before* two agents are wired together, whether their
-declared semantics actually fit: idempotency, side-effect boundaries, failure
-semantics and timeout assumptions. If they do not fit, it refuses the
-connection with a precise JSON Pointer into the offending contract.
+1. **Protocol interoperability** — adapts MCP tool definitions directly.
+2. **Formal semantics** — evaluates safe pre/postcondition expressions and
+   proves logical contradictions.
+3. **Runtime enforcement** — `ContractGuard` blocks requests that violate the
+   provider's contract.
+4. **Observability** — every static check and runtime decision emits a
+   W3C Trace Context / OTLP-compatible trace.
 
-An agent connection is not just an operation name. Two agents can agree that
-they both expose `order.create` while disagreeing about whether it is safe to
-retry, whether it writes or only reads `order`, whether a failure is terminal,
-or how long a response may take. This tool makes those assumptions explicit in
-JSON and checks them statically.
+The project keeps the V1 principles: pure Python standard library, JSON
+contracts, deterministic reports and JSON Pointers on every finding.
 
 - **Package:** `agent_contract`
 - **CLI:** `agent-contract`
-- **Schema version:** `0.1`
+- **Version:** `3.0.0`
+- **Wire schema:** `0.1` (extended, backward compatible)
 - **Python:** 3.10+
-- **Runtime dependencies:** none (standard library only)
+- **Runtime dependencies:** none
+
+## What changed from V1
+
+| V1 | V3 |
+| --- | --- |
+| Hand-written JSON only | Hand-written JSON **plus MCP tool definitions** |
+| `preconditions`/`postconditions` were prose strings | They are **safe AST expressions** validated at schema time |
+| Only string-prefix scope checks | **Resource selector algebra** with `*` / `**` wildcards |
+| Four static rules | Four static rules **plus `logical_contradiction`** |
+| Offline CLI only | CLI **plus runtime `ContractGuard`** |
+| No traces | **W3C traceparent + OTLP/JSON export** for checks and guards |
 
 ## Hard boundaries
 
-This MVP deliberately does **not** do the following:
-
 | Boundary | Behaviour |
 | --- | --- |
-| Zero runtime dependencies | Only `argparse`, `json`, `dataclasses`, `hashlib`, `pathlib`, `re`, `typing` and friends are imported. No `pydantic`, no `jsonschema`, no network client. |
-| JSON only | Contracts are JSON documents using `schema_version` `"0.1"`. YAML/TOML are out of scope. |
-| No runtime bridging | This is a static checker. It never calls, proxies, or supervises another agent. |
-| No networking | No requests, sockets, HTTP, DNS. Files on disk are the only input. |
-| No UI | Terminal and JSON output only. |
-| No code generation | It does not generate clients, servers, stubs, or schemas. |
+| Zero runtime dependencies | Standard library only: `argparse`, `ast`, `json`, `dataclasses`, `hashlib`, `secrets`, `contextvars`-style primitives, `pathlib`, `re`, `typing`. No `pydantic`, `jsonschema`, `requests`, OpenTelemetry SDK. |
+| JSON only | Contracts and MCP definitions are JSON. `schema_version` remains `"0.1"`. |
+| No network transport | The runtime guard is an in-process middleware, not an RPC bridge. Nothing is fetched, proxied or called over a network. |
+| No UI | Terminal and JSON only. |
+| No code generation | Tools, stubs and servers are not generated. MCP adaptation only produces a validated contract object. |
 
-## Install
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph Inputs
+    MCP[MCP tools/list, server.json,<br/>single tool object]
+    JSON[agent-contract JSON]
+  end
+
+  MCP --> ADAPT[adapters/mcp.py]
+  JSON --> LOAD[loader.py + schema.py]
+
+  ADAPT --> CONTRACT[AgentContract]
+  LOAD --> CONTRACT
+
+  CONTRACT --> MATCH[matching.py]
+  MATCH --> RULES[rules.py<br/>idempotency / side effects /<br/>failure / timeout]
+  MATCH --> FORMAL[formal.py<br/>DNF + domain solver]
+  RULES --> REPORT[report.py]
+  FORMAL --> REPORT
+
+  CONTRACT --> GUARD[interceptor.py<br/>ContractGuard]
+  PAYLOAD[request payload] --> GUARD
+  GUARD -->|preconditions hold| HANDLER[provider handler]
+  GUARD -->|violation| BLOCK[RuntimeViolation]
+
+  CLICHECK[CLI check / validate] --> TRACE[observability.py<br/>W3C traceparent + OTLP]
+  GUARD --> TRACE
+  REPORT --> CLICHECK
+```
+
+In words:
+
+```
+MCP document ──> MCP adapter ──┐
+                              ├──> AgentContract ──> match ──> static rules
+contract JSON ──> loader/schema┘                          └──> formal verifier
+                                                                    │
+request payload ──> ContractGuard ──> preconditions ──> handler / RuntimeViolation
+                         │
+                         └──> Tracer (traceparent, OTLP/JSON)
+```
+
+## Install and quick start
 
 ```console
 $ python -m pip install -e .
 $ agent-contract --version
-agent-contract 0.1.0
+agent-contract 3.0.0
 ```
 
-Without installing, the same CLI is available as a module:
+Without installing:
 
 ```console
 $ PYTHONPATH=src python -m agent_contract --version
 ```
 
-## Quick start
+Core commands:
 
 ```console
 $ agent-contract validate examples/compatible/provider.json
 $ agent-contract check examples/compatible/provider.json examples/compatible/consumer.json
-$ agent-contract check examples/conflict/provider.json examples/conflict/consumer.json
-$ agent-contract check examples/type_error/provider.json examples/type_error/consumer.json
-$ agent-contract explain idempotency_conflict
+$ agent-contract check examples/logical_conflict/provider.json examples/logical_conflict/consumer.json
+$ agent-contract adapt-mcp examples/mcp/weather-server.json
+$ agent-contract explain logical_contradiction
+$ agent-contract check ... --json --trace-out trace.json
 ```
 
-`check <provider> <consumer>` takes the **provider first** and the **consumer
-second**. The provider contributes its `provide` messages; the consumer
-contributes its `consume` messages.
+## MCP adapter
 
-## Contract format
+`src/agent_contract/adapters/mcp.py` accepts:
+
+| Shape | Example root |
+| --- | --- |
+| `tools/list` result | `{"tools": [...]}` |
+| JSON-RPC response | `{"jsonrpc": "2.0", "id": 1, "result": {"tools": [...]}}` |
+| Server manifest | `{"serverInfo": {...}, "tools": [...]}` |
+| Single tool | `{"name": "...", "inputSchema": {...}}` |
+| Client config with tool-bearing servers | `{"mcpServers": {"name": {"tools": [...]}}}` |
+
+If more than one `mcpServers` entry contains tools, the adapter raises
+`ambiguous_servers` at `/mcpServers` instead of silently choosing one. Adapt a
+single server (or a `tools/list` response) at a time.
+
+Each MCP tool becomes one `MessageSpec`:
+
+| MCP field | Contract field |
+| --- | --- |
+| `name` | `name`, and default `semantic_key` |
+| `description` | message `description` |
+| `inputSchema.properties` | `parameters` (`name`, `type`, `required`, `nullable`, `description`) |
+| `inputSchema.required` | required parameters, plus derived `param is not None` preconditions (custom `x-mcp-annotations.preconditions` augment, never replace, these checks) |
+
+Required parameters whose names are not valid Python identifiers (for example
+`order-id`) cannot be safely rendered as bare-name expressions; add an explicit
+`x-mcp-annotations` precondition for those.
+| `annotations.readOnlyHint` | `side_effects = "read"` |
+| `annotations.destructiveHint` / `idempotentHint` | mutation inference / `idempotent` |
+| `x-mcp-annotations` | explicit overrides for semantics; `preconditions` augment required-parameter checks |
+
+### Inference precedence
+
+1. **`x-mcp-annotations`** — explicit and authoritative.
+2. **MCP `annotations`** — standard hints when present.
+3. **Tool-name heuristics** — pure read verbs (`get_/list_/read_/search_...`) →
+   `read`; pure append verbs → `append`; any mutation verb (`create`, `delete`,
+   `update`, `get_or_create`, ...) → `write`. Mutation wins over a read verb in
+   mixed names.
+4. **Conservative fallback** — unknown tools are treated as `write`; unknown
+   write operations are non-idempotent and terminal-on-failure.
+
+Inferred scopes come from the tool name after removing verbs/generic tokens:
+`create_order_item` → `order.item`, `get_weather` → `weather`. An explicit
+`x-mcp-annotations.scopes` wins.
+
+Example:
 
 ```json
 {
-  "schema_version": "0.1",
-  "name": "order-service",
-  "version": "1.0.0",
-  "description": "Authoritative order state provider.",
-  "messages": [
-    {
-      "name": "CreateOrder",
-      "semantic_key": "order.create",
-      "direction": "provide",
-      "idempotent": true,
-      "side_effects": "write",
-      "side_effect_scopes": ["order"],
-      "failure_semantics": "retryable",
-      "timing": {
-        "expected_max_seconds": 5,
-        "min_response_seconds": 1
-      },
-      "preconditions": ["caller is authenticated"],
-      "postconditions": ["exactly one order exists"]
-    }
-  ]
+  "name": "create_alert",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "city": {"type": "string"},
+      "severity": {"type": "string"}
+    },
+    "required": ["city", "severity"]
+  },
+  "annotations": {"destructiveHint": true, "idempotentHint": false},
+  "x-mcp-annotations": {
+    "semantic_key": "alert.create",
+    "side_effects": "write",
+    "idempotent": false,
+    "failure_semantics": "terminal",
+    "scopes": ["alert"],
+    "preconditions": ["user.role == 'admin'"]
+  }
 }
 ```
 
-### Top-level fields
+```console
+$ agent-contract adapt-mcp examples/mcp/weather-server.json
+ADAPTED  examples/mcp/weather-server.json
+  contract: weather-mcp@1.2.0
+  tools: 2
+  - get_weather (get_weather): side_effects=read, idempotent=True, params=[city, days]
+  - alert.create (create_alert): side_effects=write, idempotent=False, params=[city, severity]
+trace: 00-...
+result: OK (exit 0)
+```
 
-| Field | Type | Required | Rules |
-| --- | --- | --- | --- |
-| `schema_version` | string | yes | Must be exactly `"0.1"`. |
-| `name` | string | yes | Non-empty. |
-| `version` | string | yes | Non-empty. |
-| `description` | string | no | Defaults to `""`. |
-| `messages` | array | yes | May be empty; each item must be an object. |
-| `x-*` | any | no | Extension fields are allowed at every level. |
+`--emit-contract` prints the adapted internal contract JSON. `--direction
+consume` is used when adapting a client's view of another server's tools.
 
-Unknown fields are rejected at every level unless their name starts with
-`x-`. This is intentional: a typo such as `side_effect_scope` must not silently
-become a weaker contract.
+## Contract schema (V3)
 
-### Message fields
+Top level is unchanged: `schema_version`, `name`, `version`, optional
+`description`, `messages`; unknown fields are rejected unless prefixed `x-`.
 
-| Field | Type | Required | Rules |
-| --- | --- | --- | --- |
-| `name` | string | yes | Non-empty human-readable name. |
-| `semantic_key` | string | yes | Non-empty join key. |
-| `direction` | string | yes | `provide` or `consume`. |
-| `idempotent` | boolean | yes | A real JSON boolean; `1`/`"true"` are rejected. |
-| `side_effects` | string | yes | `none`, `read`, `write` or `append`. |
-| `side_effect_scopes` | array of strings | no | Dotted resource names. Must be non-empty for `write`/`append` and empty for `none`; `read` may be empty. |
-| `failure_semantics` | string | yes | `retryable`, `terminal` or `partial`. |
-| `timing` | object | no | Defaults to both values `null`. |
-| `preconditions` | array of strings | no | Documentation for now; validated as a string array. |
-| `postconditions` | array of strings | no | Documentation for now; validated as a string array. |
+Message fields now include:
 
-### Timing fields
-
-| Field | Type | Meaning |
+| Field | Type | Notes |
 | --- | --- | --- |
-| `expected_max_seconds` | integer ≥ 0 or null | How long the consumer is willing to wait. |
-| `min_response_seconds` | integer ≥ 0 or null | Provider's declared lower bound before it can answer. |
+| `name` | string | Non-empty. |
+| `semantic_key` | string | Join key. |
+| `direction` | `provide` / `consume` | Role in the handshake. |
+| `idempotent` | boolean | Strict JSON boolean; `1` is rejected. |
+| `side_effects` | `none` / `read` / `write` / `append` | Mutation class. |
+| `description` | string | Optional human description. |
+| `side_effect_scopes` | array of scopes | Non-empty for `write`/`append`, empty for `none`; `read` may be empty. |
+| `failure_semantics` | `retryable` / `terminal` / `partial` | Retry contract. |
+| `timing` | object | `expected_max_seconds`, `min_response_seconds`. |
+| `preconditions` | array of expressions | Safe AST expressions. |
+| `postconditions` | array of expressions | Safe AST expressions. |
+| `parameters` | array of objects | `name`, `type`, `required`, `nullable`, `description`. |
 
-### Uniqueness and pointers
+`(direction, semantic_key)` must be unique. Every issue carries a JSON Pointer.
 
-Within one contract, `(direction, semantic_key)` must be unique. The same
-`semantic_key` may appear once as `provide` and once as `consume`.
+### Resource selector algebra
 
-Every schema error carries an explicit JSON Pointer, for example
-`/messages/0/idempotent` or `/messages/0/timing/min_response_seconds`. Keys
-containing `~` or `/` are RFC 6901-escaped (`~0`, `~1`).
+V3 no longer calls `startswith` on scope strings. Each scope is parsed into a
+`ResourceSelector` by `agent_contract.scopes`:
 
-The loader additionally rejects duplicate JSON object keys
-(`duplicate_key`) and strings that cannot be encoded as UTF-8, such as an
-unpaired surrogate escape (`encoding`). A contract cannot silently last-win a
-duplicate field or crash the report renderer.
+- `order` selects `order` and all descendants (`order.item`, `order.item.x`).
+- `order.item` selects that subtree.
+- `order.*` matches one additional segment at that position and, like every
+  selector, covers descendants of the matched prefix.
+- `order.**` matches zero or more additional segments.
 
-## Semantics
+Intersection is computed structurally:
 
-### `semantic_key`
-
-The join key between a provider and a consumer. Only a provider's `provide`
-message and a consumer's `consume` message with the same key are compared.
-
-Keys present on only one side are reported as `unmatched_message` **warnings**.
-They do not fail `check` (exit 0), because an agent may legitimately expose or
-consume extra operations. CI should still surface warnings: a typo in a
-`semantic_key` silently turns a real pair into two unmatched messages.
-
-Only a provider's `provide` messages and a consumer's `consume` messages
-participate. If the roles are swapped (provider declares `consume`, consumer
-declares `provide`), those messages are ignored by matching; confirm the
-argument order and `direction` values when no matched messages appear.
-
-### `idempotent`
-
-`true` means repeating the same semantic operation is safe and must not create
-an additional effect. `false` means a repeat may create another effect.
-
-Rule 1 fails when the provider and consumer disagree.
-
-### `side_effects` and `side_effect_scopes`
-
-- `none`: no resource effect. Scopes must be empty.
-- `read`: reads the scopes. Reading a resource that the other side writes is a
-  contradiction.
-- `write`, `append`: mutates the scopes. At least one scope is required.
-
-Scopes are dotted hierarchical names such as `order`, `order.item`, or
-`a.b.c`. Overlap is defined by exact equality or a dot-boundary prefix:
-
-| Left | Right | Overlap? |
+| Left | Right | Overlap |
 | --- | --- | --- |
-| `order` | `order` | yes (equal) |
-| `order` | `order.item` | yes (prefix) |
-| `order.item` | `order` | yes (prefix) |
-| `order` | `orders` | no (no dot boundary) |
+| `order` | `order` | yes |
+| `order` | `order.item` | yes |
+| `order` | `orders` | no |
+| `order.*` | `order.item` | yes |
+| `order.*` | `orders` | no |
+| `order.**` | `order.item.extra` | yes |
 | `order.item` | `order.other` | no |
-| `a.b.c` | `a.b` | yes (prefix) |
 
-Rule 2 fails when one side is `read`, the other is `write`/`append`, and at
-least one provider scope overlaps at least one consumer scope.
+## Safe expression language
 
-Write/write, read/read and non-overlapping scopes are not rule 2 errors.
+Conditions use a deliberately small subset of Python syntax, parsed with
+`ast.parse(..., mode="eval")` and executed by a hand-written tree walker. There
+is **no `eval`, `exec`, `compile`, import, call, lambda, comprehension or
+attribute write**.
 
-### `failure_semantics`
+Supported:
 
-- `retryable`: the caller may retry after the failure.
-- `terminal`: a retry is not appropriate; the failure is permanent.
-- `partial`: some effect may already have happened; used as documentation in
-  schema 0.1 and neutral for rule 3.
-
-Rule 3 fails only for the pair `retryable` vs `terminal` (in either
-direction). Two `partial` values, or `partial` vs either other value, are not
-rule 3 errors in this MVP.
-
-### `timing`
-
-Rule 4 fails when the consumer's patience is strictly shorter than the
-provider's declared minimum:
-
-```
-consumer.expected_max_seconds < provider.min_response_seconds
+```python
+order.status == "pending"
+order.amount > 0 and refund.amount <= order.amount
+status in ["pending", "paid"]
+user.role is not None
+not (retry_count >= 3)
+(price * quantity) <= budget
+items[0].sku == "A"
 ```
 
-Equality is fine. If either value is `null`/absent, the rule produces no
-finding: an unknown assumption is not treated as a conflict.
+Security rules:
 
-## Rule engine
+| Rule | Limit |
+| --- | --- |
+| Source length | 512 characters |
+| AST nodes | 200 |
+| Nesting depth | 24 |
+| Allowed nodes | constants, names, attributes, subscripts, lists/tuples, arithmetic (`+ - * / %`), unary `+ - not`, boolean `and/or`, comparisons, `in/not in`, `is/is not` |
+| Rejected | calls, lambdas, imports, comprehensions, f-strings, dict/set literals, slices, dunder names, private attributes (`x._y`), bytes/complex/non-finite constants |
 
-Rules run in this fixed order. All four rules produce `error` findings.
+Missing payload fields resolve to `UNDEFINED`; comparisons with `UNDEFINED` are
+false, so a missing required field cannot satisfy a positive comparison.
+`is None` only matches an explicit `null`; `is not None` is false for a missing
+field. Booleans and integers are distinct JSON values: `True == 1` is false,
+and `1 in [True]` is false, consistently in both the runtime evaluator and the
+formal solver.
 
-| # | Rule id | Trigger |
+**Caveat:** negation is fail-open for omitted fields. A precondition such as
+`not order.cancelled` evaluates to true when `order.cancelled` is absent. Write
+positive conditions when omission must be rejected, or add an explicit
+presence check such as `order.cancelled is not None`.
+
+Invalid expressions are schema errors (`code: "expression"`) with a JSON
+Pointer, so a bad precondition can never reach the runtime guard.
+
+## Formal contradiction detection
+
+`agent_contract.formal` converts each condition to **DNF** (disjunctive normal
+form) and checks satisfiability with a small domain solver:
+
+- equality / inequality and `is None` / `is not None`
+- ordered bounds (`<`, `<=`, `>`, `>=`), including strict boundary equality
+- membership (`in` / `not in`), finite-domain exhaustion
+- truthiness (`flag` / `not flag`)
+- variable-to-variable opposites (`x <= y` vs `x > y`)
+- boolean `and` / `or` / `not` via DNF, with a conservative branch cap
+
+For every matched message pair, it compares:
+
+1. provider `preconditions` vs consumer `preconditions`
+2. provider `preconditions` vs consumer `postconditions` ← classic handshake bug
+3. provider `postconditions` vs consumer `postconditions`
+
+The second comparison catches:
+
+```text
+provider requires: order.status == 'pending'
+consumer promises: order.status == 'paid'
+=> logical_contradiction
+```
+
+The checker is **sound, not complete**: unsupported constructs (e.g. arithmetic
+inside a comparison) are skipped rather than guessed. It reports only
+contradictions it can prove.
+
+Library API:
+
+```python
+from agent_contract.formal import (
+    assert_consistent,
+    find_contradictions,
+    conditions_contradict,
+    LogicalContradictionError,
+)
+
+conditions_contradict("status == 'A'", "status == 'B'")  # True
+```
+
+`assert_consistent(provider, consumer, match)` raises
+`LogicalContradictionError` with all `Contradiction` records. The CLI reports
+the same records as `logical_contradiction` error findings and exits `1`.
+
+## Runtime enforcement
+
+`ContractGuard` is provider-side middleware. It looks up the message by
+`semantic_key`, evaluates every precondition against the request payload, and
+raises `RuntimeViolation` before the handler runs.
+
+```python
+from agent_contract.interceptor import ContractGuard, RuntimeViolation
+
+guard = ContractGuard(provider_contract)
+guarded = guard.wrap(handler, "order.create")
+
+try:
+    guarded({"order": {"status": "pending"}})
+except RuntimeViolation as violation:
+    print(violation.code)  # precondition_failed
+    print(violation.expression)  # order.status == 'pending'
+    print(violation.traceparent)  # W3C context for propagation
+```
+
+Violation codes:
+
+| Code | Cause |
+| --- | --- |
+| `unknown_operation` | Provider does not expose the semantic key. |
+| `consumer_mismatch` | Optional consumer does not declare the key. |
+| `payload_not_object` | Payload is not a mapping. |
+| `precondition_failed` | Condition false, missing field, or evaluation error. |
+
+Every guard call produces a span named `agent_contract.runtime.guard`
+(`kind=server`), with `runtime.violation` events on failure.
+
+## Observability
+
+`agent_contract.observability.Tracer` creates W3C Trace Context:
+
+```text
+traceparent: 00-<32 hex trace-id>-<16 hex span-id>-01
+```
+
+and exports OTLP/JSON:
+
+```json
+{
+  "resourceSpans": [{
+    "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "agent-contract"}}]},
+    "scopeSpans": [{
+      "scope": {"name": "agent_contract", "version": "3.0.0"},
+      "spans": [{
+        "traceId": "...",
+        "spanId": "...",
+        "parentSpanId": "",
+        "name": "agent_contract.check",
+        "kind": 1,
+        "startTimeUnixNano": "...",
+        "endTimeUnixNano": "...",
+        "attributes": [],
+        "events": [],
+        "status": {"code": 1, "message": ""}
+      }]
+    }]
+  }]
+}
+```
+
+The CLI adds a `trace` object to `validate`, `check` and `adapt-mcp` JSON
+reports and accepts `--trace-out <path>` on those commands (`explain` is a pure
+documentation lookup and has no trace span):
+
+```console
+$ agent-contract check provider.json consumer.json --json --trace-out trace.json
+```
+
+The API also supports continuing an incoming trace:
+
+```python
+tracer = Tracer(incoming_traceparent="00-...-...-01")
+with tracer.span("downstream.call", kind="client") as span:
+    ...
+```
+
+## Compatibility rules
+
+All rules are errors. They run in this order.
+
+| # | Rule | Trigger |
 | --- | --- | --- |
 | 1 | `idempotency_conflict` | `provider.idempotent != consumer.idempotent` |
-| 2 | `side_effect_overlap` | One side `read`, the other `write`/`append`, overlapping scopes |
-| 3 | `failure_semantics_mismatch` | One side `retryable`, the other `terminal` |
+| 2 | `side_effect_overlap` | One side `read`, other `write`/`append`, selectors intersect |
+| 3 | `failure_semantics_mismatch` | One side `retryable`, other `terminal` |
 | 4 | `timeout_assumption_conflict` | `consumer.expected_max_seconds < provider.min_response_seconds` |
+| 5 | `logical_contradiction` | Proven unsatisfiable condition pair across the handshake |
 
-Findings are emitted rule-major, then by ascending `semantic_key`. Unmatched
-warnings are appended after all rule findings. Output is deterministic.
-
-Use `agent-contract explain <rule>` for the rationale and detection logic of a
-single rule. The same content is available under `--json`.
+Unmatched semantic keys are `unmatched_message` warnings and do not fail the
+check (exit `0`). Use `agent-contract explain <rule>` for rationale and
+detection details.
 
 ## CLI reference
 
-```
-agent-contract validate <file> [--json]
-agent-contract check <provider> <consumer> [--json]
+```text
+agent-contract validate <file> [--json] [--trace-out <path>]
+agent-contract check <provider> <consumer> [--json] [--trace-out <path>]
 agent-contract explain <rule> [--json]
+agent-contract adapt-mcp <file> [--json] [--emit-contract]
+                         [--direction provide|consume]
+                         [--name NAME] [--version VERSION]
+                         [--description TEXT] [--trace-out <path>]
 ```
 
 ### Exit codes
 
-| Exit | `validate` | `check` | `explain` |
-| --- | --- | --- | --- |
-| `0` | Schema valid | Compatible, or only warnings | Known rule |
-| `1` | — | At least one error finding (incompatible) | — |
-| `2` | Schema invalid, unreadable file, bad JSON | Load or schema error on either side | Unknown rule |
+| Exit | `validate` | `check` | `explain` | `adapt-mcp` |
+| --- | --- | --- | --- | --- |
+| `0` | Valid | Compatible / warnings only | Known rule | Adapted |
+| `1` | — | Error findings | — | — |
+| `2` | Schema/file error | Load/schema error | Unknown rule | MCP/load/schema error |
 
-Argparse usage errors (missing arguments, unknown subcommand) also exit `2`.
+Argparse usage errors also exit `2`.
 
-Human-readable reports go to stdout. `--json` replaces the human report with
-one JSON document on stdout; the process exit code is unchanged and is also
-mirrored in the report's `exit_code` field.
+### JSON problem shape
 
-### JSON reports
-
-All successful JSON reports start with:
+All findings use:
 
 ```json
 {
-  "tool": "agent-contract",
-  "command": "validate",
-  "schema_version": "0.1",
-  "status": "...",
-  "exit_code": 0
-}
-```
-
-Every problem (rule finding, schema error, load error, unmatched warning) uses
-the same shape:
-
-```json
-{
-  "rule": "idempotency_conflict",
+  "rule": "logical_contradiction",
   "severity": "error",
   "semantic_key": "order.create",
-  "message": "idempotency mismatch on 'order.create': provider.idempotent=True, consumer.idempotent=False",
+  "message": "...",
   "locations": [
-    {"contract": "provider", "pointer": "/messages/0/idempotent"},
-    {"contract": "consumer", "pointer": "/messages/0/idempotent"}
+    {"contract": "provider", "pointer": "/messages/0/preconditions/0"},
+    {"contract": "consumer", "pointer": "/messages/0/postconditions/0"}
   ],
-  "details": {"provider": true, "consumer": false}
+  "details": {}
 }
 ```
 
-`rule` is a rule id for compatibility findings, `"schema"` for schema issues,
-`"load"` for unreadable/parsing errors, or `"unmatched_message"` for warnings.
-`locations` carries JSON Pointers into the named side (`provider`, `consumer`,
-or `""` for a single-file `validate` report).
-
-#### `validate` report
-
-```json
-{
-  "tool": "agent-contract",
-  "command": "validate",
-  "schema_version": "0.1",
-  "target": "examples/type_error/consumer.json",
-  "status": "invalid",
-  "valid": false,
-  "exit_code": 2,
-  "contract": null,
-  "errors": [
-    {
-      "rule": "schema",
-      "severity": "error",
-      "semantic_key": null,
-      "message": "expected boolean, got string",
-      "locations": [
-        {"contract": "", "pointer": "/messages/0/idempotent"}
-      ],
-      "details": {"code": "type"}
-    }
-  ],
-  "warnings": []
-}
-```
-
-When valid, `status` is `"valid"`, `valid` is `true`, `exit_code` is `0`, and
-`contract` contains:
-
-```json
-{
-  "name": "order-service",
-  "version": "1.0.0",
-  "description": "Authoritative order state provider.",
-  "source_ref": "examples/compatible/provider.json",
-  "digest": "sha256:...",
-  "message_count": 2,
-  "provides": ["order.create", "order.get"],
-  "consumes": []
-}
-```
-
-A file that cannot be read or parsed yields `status: "error"` with a single
-`rule: "load"` problem.
-
-#### `check` report
-
-`check` adds:
-
-| Field | Meaning |
-| --- | --- |
-| `provider` / `consumer` | Contract summaries (or `null` when that side failed). |
-| `inputs` | The two paths exactly as passed on the command line. |
-| `matched` | List of `{semantic_key, provider_side, provider_message, consumer_message}`. |
-| `unmatched` | `{provider: [{semantic_key, message}], consumer: [...]}`. |
-| `errors` | Error findings (empty when compatible). |
-| `warnings` | Warning findings. |
-| `status` | `"compatible"`, `"incompatible"`, or `"error"` (load/schema failure). |
-| `compatible` | `true`, `false`, or `null` when status is `"error"`. |
-
-Warnings only still produce `status: "compatible"`, `compatible: true`,
-`exit_code: 0`.
-
-#### `explain` report
-
-```json
-{
-  "tool": "agent-contract",
-  "command": "explain",
-  "schema_version": "0.1",
-  "rule": "timeout_assumption_conflict",
-  "status": "ok",
-  "exit_code": 0,
-  "explanation": {
-    "id": "timeout_assumption_conflict",
-    "title": "Timeout budget below provider minimum",
-    "severity": "error",
-    "summary": "The consumer's patience is shorter than the provider's declared minimum response time.",
-    "rationale": "The consumer will abandon the call before the provider can answer, producing false failures, retries and duplicated load.",
-    "detection": "When both values are present: consumer.timing.expected_max_seconds < provider.timing.min_response_seconds is an error.",
-    "example": "consumer expected_max_seconds=1 vs provider min_response_seconds=2 -> timeout_assumption_conflict"
-  },
-  "error": null
-}
-```
-
-An unknown rule returns `status: "error"`, exit code `2`, `explanation: null`,
-and an `error` problem whose `details.available_rules` lists the known ids.
+`schema` and `load` problems use the same shape with `rule: "schema"` /
+`rule: "load"`; `details.code` carries the precise error code. Every report also
+contains `tool`, `command`, `schema_version`, `status`, `exit_code`, and (from
+the CLI) `trace`.
 
 ## Examples
 
-| Directory | Demonstrates | `check` exit |
+| Directory | Demonstrates | Exit |
 | --- | --- | --- |
-| `examples/compatible/` | Fully compatible provider/consumer pair. | `0` |
-| `examples/conflict/` | One message per rule; all four errors. | `1` |
-| `examples/type_error/` | `"idempotent": "yes"` is rejected with a JSON Pointer. | `2` |
+| `examples/compatible/` | Fully compatible pair | `0` |
+| `examples/conflict/` | One message per original rule | `1` |
+| `examples/type_error/` | Invalid boolean type + JSON Pointer | `2` |
+| `examples/logical_conflict/` | Provider precondition vs consumer postcondition contradiction | `1` |
+| `examples/mcp/weather-server.json` | MCP server manifest adaptation | `0` |
 
-## Demo terminal transcript
+## Demo transcript
 
 ```console
 $ agent-contract check examples/conflict/provider.json examples/conflict/consumer.json
 agent-contract check
-provider: examples/conflict/provider.json -> order-service@1.0.0 (sha256:ec7a96f434d419e920f541189180739167ab14d8a4e078b6b5a186c84219706a)
-consumer: examples/conflict/consumer.json -> checkout-agent@2.0.0 (sha256:a9c4827d7a0c3ef3a54de7fb52a01571421531c925e299dbd20c97d22cf55820)
+provider: ... -> order-service@1.0.0 (sha256:ec7a96...)
+consumer: ... -> checkout-agent@2.0.0 (sha256:a9c482...)
 matched messages: 4
   - inventory.reserve: ReserveInventory -> ReserveInventory
   - order.create: CreateOrder -> CreateOrder
   - payment.capture: CapturePayment -> CapturePayment
   - shipping.quote: QuoteShipping -> QuoteShipping
 errors:
-  - [error] idempotency_conflict: idempotency mismatch on 'order.create': provider.idempotent=True, consumer.idempotent=False
-      at provider: /messages/0/idempotent
-      at consumer: /messages/0/idempotent
-  - [error] side_effect_overlap: side_effect scope overlap on 'inventory.reserve': provider read ['inventory'] vs consumer write ['inventory.item']
-      at provider: /messages/1/side_effect_scopes
-      at consumer: /messages/1/side_effect_scopes
-  - [error] failure_semantics_mismatch: failure_semantics mismatch on 'payment.capture': provider=retryable, consumer=terminal
-      at provider: /messages/2/failure_semantics
-      at consumer: /messages/2/failure_semantics
-  - [error] timeout_assumption_conflict: timeout assumption conflict on 'shipping.quote': consumer accepts at most 1s but provider needs at least 2s
-      at provider: /messages/3/timing/min_response_seconds
-      at consumer: /messages/3/timing/expected_max_seconds
+  - [error] idempotency_conflict: ...
+  - [error] side_effect_overlap: ...
+  - [error] failure_semantics_mismatch: ...
+  - [error] timeout_assumption_conflict: ...
 result: INCOMPATIBLE (4 error(s), 0 warning(s), exit 1)
+trace: 00-064c5a0d03b6a9032aab3f63821af002-d1258cad5a066400-01
 
 $ agent-contract check examples/compatible/provider.json examples/compatible/consumer.json
-agent-contract check
-provider: examples/compatible/provider.json -> order-service@1.0.0 (sha256:0eab74dd11493f6320da27e74ef9151043bd9d14f76ad09bd914b64b41e8837a)
-consumer: examples/compatible/consumer.json -> checkout-agent@2.0.0 (sha256:8043ed996d349f8fe384268eb2f5624cab436fb7b854f7af829a9ed4e7b89370)
-matched messages: 2
-  - order.create: CreateOrder -> CreateOrder
-  - order.get: GetOrder -> GetOrder
+...
 result: COMPATIBLE (0 error(s), 0 warning(s), exit 0)
 
 $ agent-contract check examples/type_error/provider.json examples/type_error/consumer.json
-agent-contract check
-provider: examples/type_error/provider.json -> order-service@1.0.0 (sha256:cf1a8dd09644ef82df0f5e83822bd959eb476f9e689cc6931e52d349bf7ae2f9)
-consumer: examples/type_error/consumer.json -> unavailable
-matched messages: 0
-errors:
+...
   - [error] schema: expected boolean, got string
       at consumer: /messages/0/idempotent
 result: ERROR (1 error(s), 0 warning(s), exit 2)
+
+$ agent-contract check examples/logical_conflict/provider.json examples/logical_conflict/consumer.json
+...
+  - [error] logical_contradiction: provider preconditions
+      "order.status == 'pending'" conflicts with consumer postconditions
+      "order.status == 'paid'"
+      at provider: /messages/0/preconditions/0
+      at consumer: /messages/0/postconditions/0
+result: INCOMPATIBLE (1 error(s), 0 warning(s), exit 1)
+
+$ agent-contract adapt-mcp examples/mcp/weather-server.json
+ADAPTED  examples/mcp/weather-server.json
+  contract: weather-mcp@1.2.0
+  tools: 2
+  - get_weather (get_weather): side_effects=read, idempotent=True, params=[city, days]
+  - alert.create (create_alert): side_effects=write, idempotent=False, params=[city, severity]
+trace: 00-31dd29325c9ebbc292612d34d1fbbdd4-567bf942410a5289-01
+result: OK (exit 0)
 ```
 
 ## Development
 
 ```console
 $ python -m pip install -e .
-$ python -m pip install pytest pytest-cov ruff
+$ python -m pip install pytest pytest-cov ruff mypy
 $ python -m pytest --cov=agent_contract --cov-report=term-missing
 $ python -m ruff check .
 $ python -m ruff format --check .
+$ python -m mypy src
 ```
 
-The MVP suite has **102 tests** and **100% statement + branch coverage** of the
-`agent_contract` package. Tests cover the hierarchy boundary explicitly:
-`order` overlaps `order.item`, while `order` does not overlap `orders`.
+Current verification:
 
-### Project layout
+- **287 tests**, **98.01%** statement + branch coverage of `agent_contract`
+- `ruff check .` clean
+- `mypy src` clean (16 source files)
+- Demo exits: conflict `1`, compatible `0`, type_error `2`, logical `1`,
+  MCP adapt `0`
 
-```
+## Project layout
+
+```text
 agent-contract/
 ├── pyproject.toml
 ├── README.md
 ├── examples/
 │   ├── compatible/{provider,consumer}.json
 │   ├── conflict/{provider,consumer}.json
+│   ├── logical_conflict/{provider,consumer}.json
+│   ├── mcp/weather-server.json
 │   └── type_error/{provider,consumer}.json
 ├── src/agent_contract/
 │   ├── __init__.py
@@ -464,47 +576,52 @@ agent-contract/
 │   ├── model.py
 │   ├── report.py
 │   ├── rules.py
-│   └── schema.py
+│   ├── schema.py
+│   ├── expressions.py
+│   ├── formal.py
+│   ├── interceptor.py
+│   ├── observability.py
+│   ├── scopes.py
+│   └── adapters/
+│       ├── __init__.py
+│       └── mcp.py
 └── tests/
     ├── conftest.py
+    ├── test_adapters_mcp.py
     ├── test_cli.py
     ├── test_examples.py
+    ├── test_expressions.py
+    ├── test_formal.py
+    ├── test_interceptor.py
     ├── test_loader.py
     ├── test_matching.py
     ├── test_model.py
+    ├── test_observability.py
     ├── test_report.py
     ├── test_rules.py
-    └── test_schema.py
+    ├── test_schema.py
+    └── test_scopes.py
 ```
 
-## Design notes
+## Design notes and limits
 
-- **Frozen model.** `AgentContract`, `MessageSpec`, `TimingAssumption` and
-  `MatchedMessagePair` are frozen dataclasses. `provides` and `consumes` are
-  derived indexes computed once in `AgentContract.__post_init__` and sorted by
-  `semantic_key`.
-- **Digest.** `digest` is `sha256:` plus the SHA-256 of canonical JSON
-  (`sort_keys=True`, compact separators, UTF-8). Reformatted files keep the
-  same digest; message order and `x-*` extensions are part of the identity.
-- **No partial contracts.** If any schema issue exists, `parse_contract`
-  returns `None` plus *all* issues. A caller never sees a half-valid contract.
-- **Strict booleans.** Python's `bool` is a subclass of `int`; the schema
-  checks `isinstance(value, bool)` explicitly so `"idempotent": 1` is rejected.
-- **Deterministic output.** Rule-major findings, sorted matches and sorted
-  unmatched keys make CLI output and JSON reports stable for diffing.
-- **No dynamic evaluation.** Contract files are data. Nothing is executed,
-  imported, or fetched.
-
-## Limitations
-
-- The join key is `semantic_key` only; version ranges and capability
-  negotiation are out of scope.
-- `preconditions`/`postconditions` are validated strings, not executable
-  logical predicates, and are never compared across contracts.
-- `partial` failure semantics is neutral in schema 0.1; no rule currently
-  errors on it.
-- Unmatched messages are warnings, by design. A future strict mode may make
-  them errors.
-- Only JSON schema `0.1` is supported; there is no migration layer.
-- Static checking cannot prove runtime behaviour. It rejects contracts whose
-  *declared* assumptions contradict each other.
+- **Safe by construction.** The expression evaluator never calls Python's
+  `eval`/`exec`; it walks validated AST nodes and only reads mappings/sequences.
+- **Sound but incomplete formal checker.** Only provable contradictions are
+  reported. Arithmetic inside comparisons and chained comparisons are skipped
+  by the solver (they still evaluate at runtime).
+- **Phase-agnostic comparison.** Pre-vs-post contradictions are reported when
+  the same variable is constrained incompatibly; temporal semantics are not
+  modeled in schema `0.1`.
+- **MCP inference is conservative.** Unknown tools default to mutating,
+  non-idempotent, terminal semantics unless annotations or
+  `x-mcp-annotations` say otherwise.
+- **Wildcard scopes.** `*` and `**` are selector syntax, not literal resource
+  names.
+- **Programmatic contracts bypass schema.** `MessageSpec`/`AgentContract` can be
+  constructed directly; invalid selectors are then treated as non-overlapping
+  rather than raising. Run `parse_contract`/`load_contract` for untrusted input.
+- **Traces are in-memory.** Export with `--trace-out` or `Tracer.export()`;
+  there is no background exporter or network dependency.
+- **No runtime network bridge.** `ContractGuard` is an in-process middleware;
+  the transport remains the agent framework's responsibility.

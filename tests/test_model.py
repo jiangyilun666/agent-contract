@@ -47,11 +47,13 @@ def test_message_spec_to_dict_round_trips_all_fields() -> None:
         "direction": "provide",
         "idempotent": True,
         "side_effects": "append",
+        "description": "",
         "side_effect_scopes": ["order", "order.item"],
         "failure_semantics": "partial",
         "timing": {"expected_max_seconds": 5, "min_response_seconds": 2},
         "preconditions": ["authenticated"],
         "postconditions": ["order exists"],
+        "parameters": [],
         "source_path": "/messages/7",
     }
 

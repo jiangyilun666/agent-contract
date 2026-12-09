@@ -7,17 +7,19 @@ Unknown fields are rejected unless they start with ``x-``.
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from typing import Any
 
+from .expressions import ExpressionError, SafeExpression
 from .model import (
     SCHEMA_VERSION,
     AgentContract,
     MessageSpec,
+    ParameterSpec,
     TimingAssumption,
     canonical_digest,
 )
+from .scopes import ScopeError, parse_scope
 
 CONTRACT_FIELDS = frozenset({"schema_version", "name", "version", "description", "messages"})
 MESSAGE_FIELDS = frozenset(
@@ -27,21 +29,22 @@ MESSAGE_FIELDS = frozenset(
         "direction",
         "idempotent",
         "side_effects",
+        "description",
         "side_effect_scopes",
         "failure_semantics",
         "timing",
         "preconditions",
         "postconditions",
+        "parameters",
     }
 )
+PARAMETER_FIELDS = frozenset({"name", "type", "required", "nullable", "description"})
 TIMING_FIELDS = frozenset({"expected_max_seconds", "min_response_seconds"})
 
 #: A dotted name such as ``order`` or ``order.item``.  Empty segments and
 #: whitespace are rejected so that overlap checks cannot be fooled by
-#: ``order..item`` or ``order. item``.  ``fullmatch`` is used with this
-#: pattern so a trailing newline cannot slip through a ``$`` anchor.
-SCOPE_PATTERN = re.compile(r"[^\s.]+(?:\.[^\s.]+)*")
-
+#: ``order..item`` or ``order. item``.  Parsing and intersection live in
+#: :mod:`agent_contract.scopes`; this module only validates the selector text.
 _MISSING = object()
 
 _DIRECTION_VALUES = ("provide", "consume")
@@ -108,6 +111,40 @@ def _unknown_fields(
             _pointer(base, key),
             f"unknown field {key!r}; extension fields must start with 'x-'",
         )
+
+
+def _optional_string(
+    obj: dict[str, Any],
+    key: str,
+    base: str,
+    issues: _Collector,
+) -> str:
+    if key not in obj:
+        return ""
+    pointer = _pointer(base, key)
+    value = obj[key]
+    if not isinstance(value, str):
+        issues.add("type", pointer, f"expected string, got {_type_name(value)}")
+        return ""
+    return value
+
+
+def _optional_bool(
+    obj: dict[str, Any],
+    key: str,
+    base: str,
+    issues: _Collector,
+    *,
+    default: bool,
+) -> bool:
+    if key not in obj:
+        return default
+    pointer = _pointer(base, key)
+    value = obj[key]
+    if not isinstance(value, bool):
+        issues.add("type", pointer, f"expected boolean, got {_type_name(value)}")
+        return default
+    return value
 
 
 def _string_field(
@@ -216,6 +253,52 @@ def _optional_seconds(
     return value
 
 
+def _parse_parameters(value: Any, base: str, issues: _Collector) -> tuple[ParameterSpec, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        issues.add("type", base, f"expected array, got {_type_name(value)}")
+        return ()
+    result: list[ParameterSpec] = []
+    for index, raw in enumerate(value):
+        pointer = _pointer(base, index)
+        if not isinstance(raw, dict):
+            issues.add("type", pointer, f"expected object, got {_type_name(raw)}")
+            continue
+        _unknown_fields(raw, PARAMETER_FIELDS, pointer, issues)
+        name = _string_field(raw, "name", pointer, issues)
+        parameter_type = _optional_string(raw, "type", pointer, issues) or "any"
+        required = _optional_bool(raw, "required", pointer, issues, default=False)
+        nullable = _optional_bool(raw, "nullable", pointer, issues, default=False)
+        description = _optional_string(raw, "description", pointer, issues)
+        if name is None:
+            continue
+        result.append(
+            ParameterSpec(
+                name=name,
+                type=parameter_type,
+                required=required,
+                nullable=nullable,
+                description=description,
+            )
+        )
+    return tuple(result)
+
+
+def _check_expressions(
+    expressions: tuple[str, ...],
+    base: str,
+    phase: str,
+    issues: _Collector,
+) -> None:
+    for index, expression in enumerate(expressions):
+        pointer = _pointer(_pointer(base, phase), index)
+        try:
+            SafeExpression.parse(expression)
+        except ExpressionError as error:
+            issues.add("expression", pointer, str(error))
+
+
 def _parse_timing(value: Any, pointer: str, issues: _Collector) -> TimingAssumption:
     if not isinstance(value, dict):
         issues.add("type", pointer, f"expected object, got {_type_name(value)}")
@@ -247,12 +330,15 @@ def _parse_message(
     direction = _enum_field(raw, "direction", base, issues, _DIRECTION_VALUES)
     idempotent = _bool_field(raw, "idempotent", base, issues)
     side_effects = _enum_field(raw, "side_effects", base, issues, _SIDE_EFFECT_VALUES)
+    description = _optional_string(raw, "description", base, issues)
 
     before_scopes = len(issues.issues)
     scopes = _string_list_field(raw, "side_effect_scopes", base, issues)
     scopes_valid = len(issues.issues) == before_scopes
     for scope_index, scope in enumerate(scopes):
-        if not SCOPE_PATTERN.fullmatch(scope):
+        try:
+            parse_scope(scope)
+        except ScopeError:
             issues.add(
                 "value",
                 _pointer(_pointer(base, "side_effect_scopes"), scope_index),
@@ -268,6 +354,13 @@ def _parse_message(
 
     preconditions = _string_list_field(raw, "preconditions", base, issues)
     postconditions = _string_list_field(raw, "postconditions", base, issues)
+    _check_expressions(preconditions, base, "preconditions", issues)
+    _check_expressions(postconditions, base, "postconditions", issues)
+
+    if "parameters" in raw:
+        parameters = _parse_parameters(raw["parameters"], _pointer(base, "parameters"), issues)
+    else:
+        parameters = ()
 
     if direction is not None and semantic_key is not None:
         identity = (direction, semantic_key)
@@ -307,11 +400,13 @@ def _parse_message(
         direction=direction,  # type: ignore[arg-type]
         idempotent=idempotent,  # type: ignore[arg-type]
         side_effects=side_effects,  # type: ignore[arg-type]
+        description=description,
         side_effect_scopes=scopes,
         failure_semantics=failure_semantics,  # type: ignore[arg-type]
         timing=timing,
         preconditions=preconditions,
         postconditions=postconditions,
+        parameters=parameters,
         source_path=base,
     )
 

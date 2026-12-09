@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-contract"
-version = "0.1.0"
-description = "Static semantic contract checker for agent-to-agent connections."
+version = "3.0.0"
+description = "Agent Interop Trust Standard: MCP adapter, formal semantics, runtime guard, OTel traces."
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [{ name = "agent-contract contributors" }]
-keywords = ["agents", "contracts", "static-analysis", "idempotency"]
+keywords = ["agents", "contracts", "mcp", "formal-verification", "opentelemetry"]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Intended Audience :: Developers",
@@ -48,3 +48,13 @@ src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "SIM", "C4", "RUF"]
+
+[tool.mypy]
+python_version = "3.10"
+check_untyped_defs = true
+disallow_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+no_implicit_optional = true
+ignore_missing_imports = true
+exclude = ["tests/"]

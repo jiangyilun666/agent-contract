@@ -203,6 +203,7 @@ def test_explain_report_known_and_unknown_rules() -> None:
         "side_effect_overlap",
         "failure_semantics_mismatch",
         "timeout_assumption_conflict",
+        "logical_contradiction",
     ]
 
 

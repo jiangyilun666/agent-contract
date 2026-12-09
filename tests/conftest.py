@@ -92,7 +92,7 @@ def valid_document() -> dict[str, Any]:
                     "min_response_seconds": 1,
                 },
                 "preconditions": ["authenticated"],
-                "postconditions": ["one order"],
+                "postconditions": ["order.count == 1"],
             }
         ],
     }

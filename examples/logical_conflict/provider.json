@@ -1,0 +1,17 @@
+{
+  "schema_version": "0.1",
+  "name": "order-service",
+  "version": "1.0.0",
+  "description": "Provider requires a pending order.",
+  "messages": [
+    {
+      "name": "CreateOrder",
+      "semantic_key": "order.create",
+      "direction": "provide",
+      "idempotent": true,
+      "side_effects": "none",
+      "failure_semantics": "retryable",
+      "preconditions": ["order.status == 'pending'"]
+    }
+  ]
+}

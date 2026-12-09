@@ -62,6 +62,26 @@ class TimingAssumption:
 
 
 @dataclass(frozen=True)
+class ParameterSpec:
+    """One declared tool parameter, extracted from MCP ``inputSchema``."""
+
+    name: str
+    type: str = "any"
+    required: bool = False
+    nullable: bool = False
+    description: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "type": self.type,
+            "required": self.required,
+            "nullable": self.nullable,
+            "description": self.description,
+        }
+
+
+@dataclass(frozen=True)
 class MessageSpec:
     """One declared message (an operation) in a contract."""
 
@@ -70,11 +90,13 @@ class MessageSpec:
     direction: str
     idempotent: bool
     side_effects: str
+    description: str = ""
     side_effect_scopes: tuple[str, ...] = ()
     failure_semantics: str = "terminal"
     timing: TimingAssumption = field(default_factory=TimingAssumption)
     preconditions: tuple[str, ...] = ()
     postconditions: tuple[str, ...] = ()
+    parameters: tuple[ParameterSpec, ...] = ()
     source_path: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -84,11 +106,13 @@ class MessageSpec:
             "direction": self.direction,
             "idempotent": self.idempotent,
             "side_effects": self.side_effects,
+            "description": self.description,
             "side_effect_scopes": list(self.side_effect_scopes),
             "failure_semantics": self.failure_semantics,
             "timing": self.timing.to_dict(),
             "preconditions": list(self.preconditions),
             "postconditions": list(self.postconditions),
+            "parameters": [parameter.to_dict() for parameter in self.parameters],
             "source_path": self.source_path,
         }
 

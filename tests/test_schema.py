@@ -35,7 +35,7 @@ def test_valid_document_accepts_extensions_and_builds_contract() -> None:
     assert message.source_path == "/messages/0"
     assert message.side_effect_scopes == ("order",)
     assert message.preconditions == ("authenticated",)
-    assert message.postconditions == ("one order",)
+    assert message.postconditions == ("order.count == 1",)
     assert message.timing == TimingAssumption(5, 1)
 
 
@@ -248,6 +248,15 @@ def test_side_effect_scopes_require_dotted_names() -> None:
     assert "/messages/0/side_effect_scopes/3" not in pointers
 
 
+def test_side_effect_scopes_allow_resource_wildcards() -> None:
+    document = valid_document()
+    document["messages"][0]["side_effect_scopes"] = ["order.*", "order.**"]
+    contract, issues = parse(document)
+    assert issues == ()
+    assert contract is not None
+    assert contract.messages[0].side_effect_scopes == ("order.*", "order.**")
+
+
 def test_side_effect_scopes_reject_non_arrays_and_non_strings() -> None:
     document = valid_document()
     document["messages"][0]["side_effect_scopes"] = "order"
@@ -331,6 +340,82 @@ def test_same_semantic_key_is_allowed_across_directions() -> None:
     assert contract is not None
     assert len(contract.provides) == 1
     assert len(contract.consumes) == 1
+
+
+def test_message_description_and_parameters_round_trip() -> None:
+    document = valid_document()
+    document["messages"][0]["description"] = "Create one order"
+    document["messages"][0]["parameters"] = [
+        {
+            "name": "order_id",
+            "type": "string",
+            "required": True,
+            "nullable": False,
+            "description": "Order id",
+        },
+        {"name": "dry_run"},
+    ]
+    contract, issues = parse(document)
+    assert issues == ()
+    assert contract is not None
+    message = contract.messages[0]
+    assert message.description == "Create one order"
+    assert [parameter.name for parameter in message.parameters] == [
+        "order_id",
+        "dry_run",
+    ]
+    assert message.parameters[0].type == "string"
+    assert message.parameters[0].required is True
+    assert message.parameters[1].type == "any"
+    assert message.parameters[1].required is False
+
+
+def test_parameter_validation_errors() -> None:
+    document = valid_document()
+    message = document["messages"][0]
+    message["parameters"] = [
+        "not-an-object",
+        {},
+        {
+            "name": "ok",
+            "type": 5,
+            "required": "yes",
+            "nullable": 1,
+            "description": 3,
+            "unknown": True,
+        },
+    ]
+    contract, issues = parse(document)
+    assert contract is None
+    pointers = codes_by_pointer(issues)
+    assert pointers["/messages/0/parameters/0"] == "type"
+    assert pointers["/messages/0/parameters/1/name"] == "required"
+    assert pointers["/messages/0/parameters/2/type"] == "type"
+    assert pointers["/messages/0/parameters/2/required"] == "type"
+    assert pointers["/messages/0/parameters/2/nullable"] == "type"
+    assert pointers["/messages/0/parameters/2/description"] == "type"
+    assert pointers["/messages/0/parameters/2/unknown"] == "unknown_field"
+
+
+def test_parameters_must_be_an_array_or_null() -> None:
+    document = valid_document()
+    document["messages"][0]["parameters"] = "not-an-array"
+    _, issues = parse(document)
+    assert codes_by_pointer(issues)["/messages/0/parameters"] == "type"
+
+    document = valid_document()
+    document["messages"][0]["parameters"] = None
+    contract, issues = parse(document)
+    assert issues == ()
+    assert contract is not None
+    assert contract.messages[0].parameters == ()
+
+
+def test_message_description_must_be_a_string() -> None:
+    document = valid_document()
+    document["messages"][0]["description"] = 5
+    _, issues = parse(document)
+    assert codes_by_pointer(issues)["/messages/0/description"] == "type"
 
 
 def test_multiple_independent_errors_are_aggregated() -> None:
