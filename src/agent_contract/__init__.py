@@ -1,4 +1,4 @@
-"""agent-contract: Agent Interop Trust Standard.
+"""agent-contract: Agent Semantic Middleware.
 
 A zero-dependency toolkit for static semantic contract checks, MCP adaptation,
 formal condition contradiction detection, runtime enforcement and W3C/OTel
@@ -41,6 +41,7 @@ from .interceptor import (
     ContractGuard,
     GuardDecision,
     GuardResponseDecision,
+    HandlerTimeoutError,
     RuntimeViolation,
 )
 from .loader import LoadedContract, LoadError, load_contract, read_json
@@ -73,7 +74,7 @@ from .scopes import (
     selectors_overlap,
 )
 
-__version__ = "4.0.0"
+__version__ = "4.1.0"
 
 __all__ = [
     "RULES",
@@ -89,6 +90,7 @@ __all__ = [
     "FormalAnalysis",
     "GuardDecision",
     "GuardResponseDecision",
+    "HandlerTimeoutError",
     "LoadError",
     "LoadedContract",
     "Location",

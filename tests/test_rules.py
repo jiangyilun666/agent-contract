@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from agent_contract.matching import match_contracts
-from agent_contract.model import TimingAssumption
+from agent_contract.model import ParameterSpec, TimingAssumption
 from agent_contract.rules import (
     RULES,
     evaluate_rules,
@@ -67,6 +67,7 @@ def test_overlapping_scope_pairs_reports_each_pair() -> None:
 def test_rule_registry_order_and_explanations() -> None:
     assert [rule.rule_id for rule in RULES] == [
         "idempotency_conflict",
+        "parameter_contract_mismatch",
         "side_effect_overlap",
         "failure_semantics_mismatch",
         "timeout_assumption_conflict",
@@ -314,3 +315,97 @@ def test_evaluate_rules_returns_empty_tuple_when_compatible() -> None:
         {"idempotent": True, "side_effects": "write"},
     )
     assert findings == ()
+
+
+def test_parameter_type_contract_mismatch() -> None:
+    findings = run(
+        {"parameters": (ParameterSpec(name="order_id", type="integer", required=True),)},
+        {"parameters": (ParameterSpec(name="order_id", type="string", required=True),)},
+    )
+    assert [finding.rule for finding in findings] == ["parameter_contract_mismatch"]
+    finding = findings[0]
+    assert finding.severity == "error"
+    assert finding.details["issues"][0]["parameter"] == "order_id"
+    assert "incompatible types" in finding.details["issues"][0]["reason"]
+    assert finding.locations[0].contract == "provider"
+    assert finding.locations[1].contract == "consumer"
+
+
+def test_parameter_required_flag_mismatch() -> None:
+    findings = run(
+        {"parameters": (ParameterSpec(name="order_id", type="string", required=True),)},
+        {"parameters": (ParameterSpec(name="order_id", type="string", required=False),)},
+    )
+    assert [finding.rule for finding in findings] == ["parameter_contract_mismatch"]
+    assert "required flag differs" in findings[0].details["issues"][0]["reason"]
+
+
+def test_parameter_missing_on_either_side() -> None:
+    findings = run(
+        {"parameters": (ParameterSpec(name="a", type="string"),)},
+        {"parameters": (ParameterSpec(name="b", type="string"),)},
+    )
+    assert [finding.rule for finding in findings] == ["parameter_contract_mismatch"]
+    reasons = {issue["reason"] for issue in findings[0].details["issues"]}
+    assert len(reasons) == 2
+
+
+def test_parameter_enum_subset_compatibility() -> None:
+    safe = run(
+        {
+            "parameters": (
+                ParameterSpec(
+                    name="mode",
+                    type="string",
+                    enum=("fast", "safe"),
+                ),
+            )
+        },
+        {
+            "parameters": (
+                ParameterSpec(
+                    name="mode",
+                    type="string",
+                    enum=("safe",),
+                ),
+            )
+        },
+    )
+    assert safe == ()
+
+    unsafe = run(
+        {
+            "parameters": (
+                ParameterSpec(
+                    name="mode",
+                    type="string",
+                    enum=("fast", "safe"),
+                ),
+            )
+        },
+        {
+            "parameters": (
+                ParameterSpec(
+                    name="mode",
+                    type="string",
+                    enum=("turbo",),
+                ),
+            )
+        },
+    )
+    assert [finding.rule for finding in unsafe] == ["parameter_contract_mismatch"]
+    assert "enum is not a subset" in unsafe[0].details["issues"][0]["reason"]
+
+
+def test_parameter_nullability_and_numeric_covariance() -> None:
+    nullable = run(
+        {"parameters": (ParameterSpec(name="x", type="string"),)},
+        {"parameters": (ParameterSpec(name="x", type="string", nullable=True),)},
+    )
+    assert "consumer may send null" in nullable[0].details["issues"][0]["reason"]
+
+    safe = run(
+        {"parameters": (ParameterSpec(name="x", type="number"),)},
+        {"parameters": (ParameterSpec(name="x", type="integer"),)},
+    )
+    assert safe == ()

@@ -38,7 +38,7 @@ MESSAGE_FIELDS = frozenset(
         "parameters",
     }
 )
-PARAMETER_FIELDS = frozenset({"name", "type", "required", "nullable", "description"})
+PARAMETER_FIELDS = frozenset({"name", "type", "required", "nullable", "description", "enum"})
 TIMING_FIELDS = frozenset({"expected_max_seconds", "min_response_seconds"})
 
 #: A dotted name such as ``order`` or ``order.item``.  Empty segments and
@@ -253,6 +253,33 @@ def _optional_seconds(
     return value
 
 
+def _scalar_list_field(
+    obj: dict[str, Any],
+    key: str,
+    base: str,
+    issues: _Collector,
+) -> tuple[Any, ...]:
+    if key not in obj:
+        return ()
+    pointer = _pointer(base, key)
+    value = obj[key]
+    if not isinstance(value, list):
+        issues.add("type", pointer, f"expected array, got {_type_name(value)}")
+        return ()
+    result: list[Any] = []
+    for index, item in enumerate(value):
+        item_pointer = _pointer(pointer, index)
+        if not isinstance(item, (str, int, float, bool)) and item is not None:
+            issues.add(
+                "type",
+                item_pointer,
+                "enum values must be strings, numbers, booleans or null",
+            )
+            continue
+        result.append(item)
+    return tuple(result)
+
+
 def _parse_parameters(value: Any, base: str, issues: _Collector) -> tuple[ParameterSpec, ...]:
     if value is None:
         return ()
@@ -271,6 +298,7 @@ def _parse_parameters(value: Any, base: str, issues: _Collector) -> tuple[Parame
         required = _optional_bool(raw, "required", pointer, issues, default=False)
         nullable = _optional_bool(raw, "nullable", pointer, issues, default=False)
         description = _optional_string(raw, "description", pointer, issues)
+        enum_values = _scalar_list_field(raw, "enum", pointer, issues)
         if name is None:
             continue
         result.append(
@@ -280,6 +308,7 @@ def _parse_parameters(value: Any, base: str, issues: _Collector) -> tuple[Parame
                 required=required,
                 nullable=nullable,
                 description=description,
+                enum=enum_values,
             )
         )
     return tuple(result)

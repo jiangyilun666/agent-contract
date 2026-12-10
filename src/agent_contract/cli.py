@@ -110,6 +110,18 @@ def build_parser() -> argparse.ArgumentParser:
         dest="strict_unmatched",
         help="downgrade unmatched messages to warnings (zero matches still fails)",
     )
+    check_parser.add_argument(
+        "--fail-on-unverified",
+        action="store_true",
+        default=True,
+        help="fail CI when a condition could not be formally verified (default: enabled)",
+    )
+    check_parser.add_argument(
+        "--no-fail-on-unverified",
+        action="store_false",
+        dest="fail_on_unverified",
+        help="keep unverified conditions as warnings (not CI-gating)",
+    )
 
     explain_parser = subparsers.add_parser(
         "explain",
@@ -257,6 +269,7 @@ def _run_check(args: argparse.Namespace) -> int:
                 contracts["consumer"],
                 match,
                 strict_unmatched=args.strict_unmatched,
+                fail_on_unverified=args.fail_on_unverified,
             )
             report = build_check_report(match, findings, args.provider, args.consumer)
 

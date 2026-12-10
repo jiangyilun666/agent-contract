@@ -1,14 +1,19 @@
 from __future__ import annotations
 
 import re
+import time
+from collections.abc import Mapping
+from typing import Any
 
 import pytest
 
 from agent_contract.interceptor import (
     ContractGuard,
     GuardDecision,
+    HandlerTimeoutError,
     RuntimeViolation,
 )
+from agent_contract.model import TimingAssumption
 from agent_contract.observability import Tracer
 from conftest import make_contract, make_message
 
@@ -288,3 +293,172 @@ def test_guard_response_reads_side_effects_convention() -> None:
     with pytest.raises(RuntimeViolation) as excinfo:
         guard.guard_response("order.create", {"side_effects": "write"})
     assert excinfo.value.code == "side_effect_mismatch"
+
+
+def test_wrap_caches_by_request_id_and_skips_second_handler_call() -> None:
+    guard = ContractGuard(response_contract(postconditions=()))
+    calls: list[Mapping[str, Any]] = []
+
+    def handler(payload):
+        calls.append(payload)
+        return {"ok": len(calls)}
+
+    wrapped = guard.wrap(handler, "order.create")
+    first = wrapped({"request_id": "req-1", "value": 1})
+    second = wrapped({"request_id": "req-1", "value": 2})
+    assert first == {"ok": 1}
+    assert second == first
+    assert len(calls) == 1
+    assert guard.cache_hits == 1
+
+    third = wrapped({"request_id": "req-2"})
+    assert third == {"ok": 2}
+    assert len(calls) == 2
+
+    guard.clear_idempotency_cache()
+    wrapped({"request_id": "req-2"})
+    assert len(calls) == 3
+
+
+def test_idempotency_cache_can_be_disabled() -> None:
+    guard = ContractGuard(response_contract(postconditions=()), idempotency_cache_size=0)
+    calls: list[int] = []
+
+    def handler(payload):
+        calls.append(1)
+        return {"ok": len(calls)}
+
+    wrapped = guard.wrap(handler, "order.create")
+    wrapped({"request_id": "same"})
+    wrapped({"request_id": "same"})
+    assert len(calls) == 2
+    assert guard.cache_hits == 0
+
+
+def test_handler_timeout_terminal_and_retryable() -> None:
+    terminal = make_contract(
+        [
+            make_message(
+                "order.create",
+                preconditions=(),
+                timing=TimingAssumption(expected_max_seconds=0),
+                failure_semantics="terminal",
+            )
+        ],
+        name="provider",
+    )
+    guard = ContractGuard(terminal)
+
+    def slow(payload):
+        time.sleep(0.05)
+        return {"ok": True}
+
+    with pytest.raises(HandlerTimeoutError) as excinfo:
+        guard.wrap(slow, "order.create")({})
+    assert isinstance(excinfo.value, TimeoutError)
+    assert excinfo.value.code == "timeout"
+    assert excinfo.value.retryable is False
+    assert excinfo.value.timeout_seconds == 0
+
+    retryable = make_contract(
+        [
+            make_message(
+                "order.create",
+                preconditions=(),
+                timing=TimingAssumption(expected_max_seconds=0),
+                failure_semantics="retryable",
+            )
+        ],
+        name="provider",
+    )
+    with pytest.raises(HandlerTimeoutError) as excinfo:
+        ContractGuard(retryable).wrap(slow, "order.create")({})
+    assert excinfo.value.retryable is True
+
+
+def test_no_timeout_configured_runs_handler_normally() -> None:
+    guard = ContractGuard(response_contract(postconditions=()))
+    wrapped = guard.wrap(lambda payload: {"ok": True}, "order.create")
+    assert wrapped({"request_id": "no-timeout"}) == {"ok": True}
+
+
+def test_handler_exception_propagates_through_timeout_wrapper() -> None:
+    contract = make_contract(
+        [
+            make_message(
+                "order.create",
+                preconditions=(),
+                timing=TimingAssumption(expected_max_seconds=5),
+            )
+        ],
+        name="provider",
+    )
+    guard = ContractGuard(contract)
+
+    def boom(payload):
+        raise ValueError("boom")
+
+    with pytest.raises(ValueError, match="boom"):
+        guard.wrap(boom, "order.create")({})
+
+
+def test_timeout_error_serialization_and_guard_response_unknown() -> None:
+    contract = make_contract(
+        [
+            make_message(
+                "order.create",
+                preconditions=(),
+                timing=TimingAssumption(expected_max_seconds=0),
+                failure_semantics="retryable",
+            )
+        ],
+        name="provider",
+    )
+    guard = ContractGuard(contract)
+
+    def slow(payload):
+        time.sleep(0.05)
+        return {"ok": True}
+
+    with pytest.raises(HandlerTimeoutError) as excinfo:
+        guard.wrap(slow, "order.create")({})
+    payload = excinfo.value.to_dict()
+    assert payload["retryable"] is True
+    assert payload["timeout_seconds"] == 0
+
+    with pytest.raises(RuntimeViolation) as missing:
+        guard.guard_response("order.missing", {})
+    assert missing.value.code == "unknown_operation"
+
+
+def test_postcondition_evaluation_error_is_a_violation() -> None:
+    contract = make_contract(
+        [
+            make_message(
+                "order.create",
+                preconditions=(),
+                postconditions=("1 / order.amount > 0",),
+                side_effects="none",
+            )
+        ],
+        name="provider",
+    )
+    guard = ContractGuard(contract)
+    with pytest.raises(RuntimeViolation) as excinfo:
+        guard.guard_response("order.create", {"order": {"amount": 0}})
+    assert excinfo.value.code == "postcondition_failed"
+
+
+def test_idempotency_cache_eviction() -> None:
+    guard = ContractGuard(response_contract(postconditions=()), idempotency_cache_size=1)
+    calls: list[int] = []
+
+    def handler(payload):
+        calls.append(1)
+        return {"call": len(calls)}
+
+    wrapped = guard.wrap(handler, "order.create")
+    wrapped({"request_id": "one"})
+    wrapped({"request_id": "two"})
+    wrapped({"request_id": "one"})
+    assert len(calls) == 3

@@ -207,6 +207,7 @@ def test_explain_report_known_and_unknown_rules() -> None:
     assert unknown["error"]["details"]["code"] == "unknown_rule"
     assert unknown["error"]["details"]["available_rules"] == [
         "idempotency_conflict",
+        "parameter_contract_mismatch",
         "side_effect_overlap",
         "failure_semantics_mismatch",
         "timeout_assumption_conflict",
@@ -275,7 +276,7 @@ def test_format_explain_human_output() -> None:
     assert "available rules:" in unknown
 
 
-def test_check_report_lists_unverified_conditions_without_failing() -> None:
+def test_check_report_gates_unverified_conditions_by_default() -> None:
     provider = make_contract(
         [
             make_message(
@@ -298,13 +299,20 @@ def test_check_report_lists_unverified_conditions_without_failing() -> None:
     match = match_contracts(provider, consumer)
     findings = evaluate_rules(provider, consumer, match)
     report = build_check_report(match, findings, "p.json", "c.json")
-    assert report["status"] == "compatible"
-    assert report["exit_code"] == 0
+    assert report["status"] == "incompatible"
+    assert report["exit_code"] == 1
     assert len(report["unverified_conditions"]) == 2
     assert {item["side"] for item in report["unverified_conditions"]} == {
         "provider",
         "consumer",
     }
+    assert {error["rule"] for error in report["errors"]} == {"unverified_condition"}
     rendered = format_check(report)
     assert "unverified conditions: 2" in rendered
-    assert "[warning] unverified_condition" in rendered
+    assert "[error] unverified_condition" in rendered
+
+    relaxed = evaluate_rules(provider, consumer, match, fail_on_unverified=False)
+    relaxed_report = build_check_report(match, relaxed, "p.json", "c.json")
+    assert relaxed_report["status"] == "compatible"
+    assert relaxed_report["exit_code"] == 0
+    assert "[warning] unverified_condition" in format_check(relaxed_report)

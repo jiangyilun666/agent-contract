@@ -7,6 +7,7 @@ from typing import Any
 from agent_contract.model import (
     AgentContract,
     MessageSpec,
+    ParameterSpec,
     TimingAssumption,
     canonical_digest,
 )
@@ -24,6 +25,7 @@ def make_message(
     timing: TimingAssumption | None = None,
     preconditions: tuple[str, ...] = (),
     postconditions: tuple[str, ...] = (),
+    parameters: tuple[ParameterSpec, ...] = (),
     source_path: str = "/messages/0",
 ) -> MessageSpec:
     return MessageSpec(
@@ -37,6 +39,7 @@ def make_message(
         timing=timing or TimingAssumption(),
         preconditions=preconditions,
         postconditions=postconditions,
+        parameters=parameters,
         source_path=source_path,
     )
 

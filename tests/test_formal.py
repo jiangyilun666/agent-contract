@@ -429,7 +429,7 @@ def test_analyze_conditions_classifies_coverage_gap() -> None:
     assert formal.analyze_conditions("not valid !!", "x == 1").status == "unsupported"
 
 
-def test_unverified_conditions_become_warnings_not_errors() -> None:
+def test_unverified_conditions_gate_ci_by_default() -> None:
     provider, consumer, match = contract_pair(
         make_message("order.create", preconditions=("price * quantity <= budget",)),
         make_message(
@@ -439,7 +439,14 @@ def test_unverified_conditions_become_warnings_not_errors() -> None:
         ),
     )
     findings = agent_rules.evaluate_rules(provider, consumer, match)
-    warnings = [finding for finding in findings if finding.rule == "unverified_condition"]
-    assert len(warnings) == 2
-    assert all(finding.severity == "warning" for finding in warnings)
-    assert not any(finding.severity == "error" for finding in findings)
+    unverified = [finding for finding in findings if finding.rule == "unverified_condition"]
+    assert len(unverified) == 2
+    assert all(finding.severity == "error" for finding in unverified)
+
+    warnings = agent_rules.evaluate_rules(provider, consumer, match, fail_on_unverified=False)
+    assert all(
+        finding.severity == "warning"
+        for finding in warnings
+        if finding.rule == "unverified_condition"
+    )
+    assert not any(finding.severity == "error" for finding in warnings)

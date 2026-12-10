@@ -1,6 +1,6 @@
-# Agent 互操作信任标准 (Agent Interop Trust Standard)
+# Agent Semantic Middleware (agent-contract)
 
-**agent-contract V4** is a zero-runtime-dependency trust layer for agent-to-agent
+**agent-contract V4.1** is a zero-runtime-dependency semantic middleware for agent-to-agent
 interoperability. It turns "our tool names look similar" into an explicit,
 machine-checkable handshake:
 
@@ -14,30 +14,34 @@ machine-checkable handshake:
    W3C Trace Context / OTLP-compatible trace.
 
 The project keeps the V1 principles: pure Python standard library, JSON
-contracts, deterministic reports and JSON Pointers on every finding. V4 makes
-the trust boundary **fail-closed by default**.
+contracts, deterministic reports and JSON Pointers on every finding. V4.1
+makes the trust boundary **fail-closed by default** and turns formal-coverage
+gaps into CI failures.
 
 - **Package:** `agent_contract`
 - **CLI:** `agent-contract`
-- **Version:** `4.0.0`
+- **Version:** `4.1.0`
 - **License:** Apache-2.0
 - **Wire schema:** `0.1` (extended, backward compatible)
 - **Python:** 3.10+
 - **Runtime dependencies:** none
 
-## V4 P0 hardening
+## V4.1 hardening
 
-| Failure mode | V4 behaviour |
+| Failure mode | V4.1 behaviour |
 | --- | --- |
 | Zero matched messages returned `COMPATIBLE` | `no_matched_messages` is an **error**; exit `1`. |
 | Unmatched methods were warnings | `--strict-unmatched` is **on by default**; every unmatched declaration is an error. `--no-strict-unmatched` restores warning-only behaviour. |
-| Solver silently skipped arithmetic | Unsupported conditions are reported as `unverified_condition` **warnings** and listed in `unverified_conditions`; never a silent green. |
+| Solver silently skipped arithmetic | Unsupported conditions become `unverified_condition` **errors** by default, listed in `unverified_conditions`, and exit `1`. `--no-fail-on-unverified` restores warning-only. |
 | Missing payload fields could satisfy `not x` | Missing fields now raise `UndefinedFieldError` and are **blocked**. Use explicit `present(x)` to check presence. |
 | Guard only checked provider preconditions | `wrap()` now also validates **postconditions** and **observed side effects** after the handler. |
+| Parameters were informational only | `parameter_contract_mismatch` checks required/nullability/type/enum compatibility. |
+| Retries could execute a request twice | Request-id idempotency cache prevents a second handler execution. |
+| Handlers had no time budget | `expected_max_seconds` is enforced; `HandlerTimeoutError` exposes `retryable` from `failure_semantics`. |
 
 ## What changed from V1
 
-| V1 | V3 | V4 |
+| V1 | V3 | V4.1 |
 | --- | --- | --- |
 | Hand-written JSON only | JSON **plus MCP tool definitions** | Same, stricter MCP validation |
 | Conditions were prose strings | Safe AST expressions | Fail-closed on missing fields, explicit `present()` |
@@ -108,7 +112,7 @@ request payload ──> ContractGuard ──> preconditions ──> handler
 ```console
 $ python -m pip install -e .
 $ agent-contract --version
-agent-contract 4.0.0
+agent-contract 4.1.0
 ```
 
 Without installing:
@@ -151,7 +155,7 @@ Each MCP tool becomes one `MessageSpec`:
 | --- | --- |
 | `name` | `name`, and default `semantic_key` |
 | `description` | message `description` |
-| `inputSchema.properties` | `parameters` (`name`, `type`, `required`, `nullable`, `description`) |
+| `inputSchema.properties` | `parameters` (`name`, `type`, `required`, `nullable`, `description`, `enum`) |
 | `inputSchema.required` | required parameters, plus derived `param is not None` preconditions (custom `x-mcp-annotations.preconditions` augment, never replace, these checks) |
 
 Required parameters whose names are not valid Python identifiers (for example
@@ -215,7 +219,7 @@ result: OK (exit 0)
 `--emit-contract` prints the adapted internal contract JSON. `--direction
 consume` is used when adapting a client's view of another server's tools.
 
-## Contract schema (V4)
+## Contract schema (V4.1)
 
 Top level is unchanged: `schema_version`, `name`, `version`, optional
 `description`, `messages`; unknown fields are rejected unless prefixed `x-`.
@@ -235,7 +239,7 @@ Message fields now include:
 | `timing` | object | `expected_max_seconds`, `min_response_seconds`. |
 | `preconditions` | array of expressions | Safe AST expressions. |
 | `postconditions` | array of expressions | Safe AST expressions. |
-| `parameters` | array of objects | `name`, `type`, `required`, `nullable`, `description`. |
+| `parameters` | array of objects | `name`, `type`, `required`, `nullable`, `description`, optional `enum`. |
 
 `(direction, semantic_key)` must be unique. Every issue carries a JSON Pointer.
 
@@ -344,10 +348,12 @@ The checker is **sound, not complete**, and it is honest about the gap.
 Unsupported constructs (arithmetic inside a comparison, `present()`, chained
 comparisons, branch-cap overflow) are never silently treated as compatible:
 
-- a `unverified_condition` **warning** is emitted with a JSON Pointer;
+- an `unverified_condition` **error** is emitted with a JSON Pointer;
 - the `check --json` report contains an explicit
   `unverified_conditions` array;
-- human output prints an `unverified conditions: N` section.
+- human output prints an `unverified conditions: N` section;
+- the process exits `1`, so CI cannot go green on an incomplete proof.
+  `--no-fail-on-unverified` downgrades this to a warning for exploratory use.
 
 Example:
 
@@ -358,11 +364,11 @@ consumer postcondition: price * quantity > 999999
 unverified conditions: 2
   - provider preconditions: price * quantity <= budget
   - consumer postconditions: price * quantity > 999999
-result: COMPATIBLE (0 error(s), 2 warning(s), exit 0)
+result: INCOMPATIBLE (2 error(s), 0 warning(s), exit 1)
 ```
 
-The result remains exit `0` because the condition is a warning, not a proven
-error, but it is impossible to mistake this for a complete verification.
+The result is `INCOMPATIBLE` because an unverified condition is not a pass: an
+unknown cannot be treated as safe in a CI gate.
 
 Library API:
 
@@ -394,15 +400,20 @@ the same records as `logical_contradiction` error findings and exits `1`.
 request/response contract:
 
 1. preconditions against the request payload (before the handler);
-2. handler execution;
-3. postconditions against the response payload;
-4. observed side effects against the declared `side_effects`.
+2. idempotency-key lookup (a duplicate `request_id` returns the cached result);
+3. handler execution under `timing.expected_max_seconds`;
+4. postconditions against the response payload;
+5. observed side effects against the declared `side_effects`.
 
 A violation raises `RuntimeViolation`; response violations are raised after the
 handler has run, so the caller never receives a non-compliant response.
 
 ```python
-from agent_contract.interceptor import ContractGuard, RuntimeViolation
+from agent_contract.interceptor import (
+    ContractGuard,
+    HandlerTimeoutError,
+    RuntimeViolation,
+)
 
 guard = ContractGuard(
     provider_contract,
@@ -437,10 +448,33 @@ Violation codes:
 | `invalid_response` | Postconditions exist but response is not a mapping. |
 | `side_effect_mismatch` | Declared and observed side effects differ. |
 | `invalid_side_effects` | Observed effect is not `none/read/write/append`. |
+| `timeout` | `HandlerTimeoutError`, carrying `retryable` from `failure_semantics`. |
 
-Every guard call produces spans named `agent_contract.runtime.guard` and
-`agent_contract.runtime.guard_response` (`kind=server`), with
-`runtime.violation` events on failure.
+### Idempotency keys
+
+`wrap()` extracts a non-empty string `request_id` from the payload by default
+(configurable with `request_id_key`). A duplicate request id returns the cached
+successful result without invoking the handler again. Cache hits are counted in
+`guard.cache_hits`; use `clear_idempotency_cache()` to reset. The cache is
+in-memory and bounded by `idempotency_cache_size` (default 1024).
+
+### Timeouts and failure semantics
+
+If `terms.timing.expected_max_seconds` is set, the handler runs in a daemon
+worker thread and `join(timeout)` enforces the budget. On timeout the guard
+raises `HandlerTimeoutError`:
+
+- `.retryable` is `True` when `failure_semantics == "retryable"`, so an upper
+  layer may retry under its own policy;
+- terminal/partial semantics produce `.retryable == False` and should be
+  treated as blocked;
+- the worker thread cannot be forcibly killed by Python; document that a timed
+  out handler may still finish in the background (and any already-performed
+  side effects cannot be rolled back).
+
+Every guard call produces spans named `agent_contract.runtime.guard`,
+`agent_contract.runtime.handler` and `agent_contract.runtime.guard_response`
+(`kind=server`), with `runtime.violation` events on failure.
 
 ## Observability
 
@@ -457,7 +491,7 @@ and exports OTLP/JSON:
   "resourceSpans": [{
     "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "agent-contract"}}]},
     "scopeSpans": [{
-      "scope": {"name": "agent_contract", "version": "4.0.0"},
+      "scope": {"name": "agent_contract", "version": "4.1.0"},
       "spans": [{
         "traceId": "...",
         "spanId": "...",
@@ -499,12 +533,13 @@ this order.
 | # | Rule | Severity | Trigger |
 | --- | --- | --- | --- |
 | 1 | `idempotency_conflict` | error | `provider.idempotent != consumer.idempotent` |
-| 2 | `side_effect_overlap` | error | One side `read`, other `write`/`append`, selectors intersect |
-| 3 | `failure_semantics_mismatch` | error | One side `retryable`, other `terminal` |
-| 4 | `timeout_assumption_conflict` | error | `consumer.expected_max_seconds < provider.min_response_seconds` |
-| 5 | `no_matched_messages` | error | The matched set is empty; the handshake cannot route any operation |
-| 6 | `unverified_condition` | warning | A condition pair is outside the formal solver |
-| 7 | `logical_contradiction` | error | Proven unsatisfiable condition pair across the handshake |
+| 2 | `parameter_contract_mismatch` | error | Missing parameters, required/nullability differences, incompatible types, or non-subset enums |
+| 3 | `side_effect_overlap` | error | One side `read`, other `write`/`append`, selectors intersect |
+| 4 | `failure_semantics_mismatch` | error | One side `retryable`, other `terminal` |
+| 5 | `timeout_assumption_conflict` | error | `consumer.expected_max_seconds < provider.min_response_seconds` |
+| 6 | `no_matched_messages` | error | The matched set is empty; the handshake cannot route any operation |
+| 7 | `unverified_condition` | error by default | A condition pair is outside the formal solver; `--no-fail-on-unverified` downgrades to warning |
+| 8 | `logical_contradiction` | error | Proven unsatisfiable condition pair across the handshake |
 
 ### Unmatched messages are errors by default
 
@@ -531,6 +566,7 @@ Use `agent-contract explain <rule>` for rationale and detection details.
 agent-contract validate <file> [--json] [--trace-out <path>]
 agent-contract check <provider> <consumer> [--json] [--trace-out <path>]
                        [--strict-unmatched | --no-strict-unmatched]
+                       [--fail-on-unverified | --no-fail-on-unverified]
 agent-contract explain <rule> [--json]
 agent-contract adapt-mcp <file> [--json] [--emit-contract]
                          [--direction provide|consume]
@@ -548,6 +584,7 @@ agent-contract adapt-mcp <file> [--json] [--emit-contract]
 
 Argparse usage errors also exit `2`. Unmatched messages are errors unless
 `--no-strict-unmatched` is passed; zero matched messages always exits `1`.
+Formal-coverage gaps are errors unless `--no-fail-on-unverified` is passed.
 
 ### JSON problem shape
 
@@ -582,7 +619,7 @@ the CLI) `trace`.
 | `examples/conflict/` | One message per original rule | `1` |
 | `examples/type_error/` | Invalid boolean type + JSON Pointer | `2` |
 | `examples/logical_conflict/` | Provider precondition vs consumer postcondition contradiction | `1` |
-| `examples/unverified/` | Arithmetic conditions outside the solver; explicit coverage warning | `0` |
+| `examples/unverified/` | Arithmetic conditions outside the solver; CI gate fails | `1` (use `--no-fail-on-unverified` for `0`) |
 | `examples/mcp/weather-server.json` | MCP server manifest adaptation | `0` |
 
 ## Demo transcript
@@ -629,9 +666,9 @@ $ agent-contract check examples/unverified/provider.json examples/unverified/con
 unverified conditions: 2
   - provider preconditions: price * quantity <= budget (...)
   - consumer postconditions: price * quantity > 999999 (...)
-warnings:
-  - [warning] unverified_condition: ...
-result: COMPATIBLE (0 error(s), 2 warning(s), exit 0)
+errors:
+  - [error] unverified_condition: ...
+result: INCOMPATIBLE (2 error(s), 0 warning(s), exit 1)
 
 $ agent-contract adapt-mcp examples/mcp/weather-server.json
 ADAPTED  examples/mcp/weather-server.json
@@ -656,11 +693,12 @@ $ python -m mypy src
 
 Current verification:
 
-- **303 tests**, **97.77%** statement + branch coverage of `agent_contract`
+- **319 tests**, **97.36%** statement + branch coverage of `agent_contract`
 - `ruff check .` clean
 - `mypy src` clean (16 source files)
 - Demo exits: conflict `1`, compatible `0`, type_error `2`, logical `1`,
-  unverified `0` (2 warnings), MCP adapt `0`
+  unverified `1` (2 unverified errors; `--no-fail-on-unverified` -> `0`),
+  MCP adapt `0`
 - CI: `.github/workflows/ci.yml` matrix over Python 3.10/3.11/3.12 and
   Ubuntu/Windows/macOS
 

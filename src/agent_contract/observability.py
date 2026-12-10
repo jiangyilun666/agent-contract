@@ -189,7 +189,7 @@ class Tracer:
     def __init__(
         self,
         service_name: str = "agent-contract",
-        version: str = "4.0.0",
+        version: str = "4.1.0",
         *,
         incoming_traceparent: str | None = None,
     ) -> None:

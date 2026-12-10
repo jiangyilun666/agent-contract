@@ -46,7 +46,7 @@ def test_invalid_trace_flags_are_rejected() -> None:
 
 
 def test_tracer_creates_parent_child_spans() -> None:
-    tracer = Tracer(service_name="test-service", version="4.0.0")
+    tracer = Tracer(service_name="test-service", version="4.1.0")
     with tracer.span("root", kind="server", attributes={"a": 1}) as root:
         assert tracer.current_span is root
         root.add_event("started", {"phase": "init"})

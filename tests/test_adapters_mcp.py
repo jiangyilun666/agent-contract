@@ -639,3 +639,45 @@ def test_destructive_verbs_win_over_read_verbs() -> None:
     messages = adaptation.contract.messages
     assert [message.side_effects for message in messages] == ["write", "write", "write"]
     assert messages[1].side_effect_scopes == ("cache",)
+
+
+def test_mcp_enum_values_are_preserved() -> None:
+    adaptation = adapt_mcp_document(
+        {
+            "tools": [
+                {
+                    "name": "set_mode",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "mode": {
+                                "type": "string",
+                                "enum": ["fast", "safe"],
+                            }
+                        },
+                    },
+                }
+            ]
+        }
+    )
+    parameter = adaptation.contract.messages[0].parameters[0]
+    assert parameter.enum == ("fast", "safe")
+    assert parameter.to_dict()["enum"] == ["fast", "safe"]
+
+
+def test_invalid_mcp_enum_is_rejected() -> None:
+    with pytest.raises(MCPAdapterError) as excinfo:
+        adapt_mcp_document(
+            {
+                "tools": [
+                    {
+                        "name": "set_mode",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {"mode": {"type": "string", "enum": "fast"}},
+                        },
+                    }
+                ]
+            }
+        )
+    assert excinfo.value.code == "type"

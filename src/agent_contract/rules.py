@@ -21,6 +21,7 @@ from .model import (
     AgentContract,
     MatchedMessagePair,
     MessageSpec,
+    ParameterSpec,
 )
 from .scopes import scope_overlaps
 
@@ -97,6 +98,181 @@ def overlapping_scope_pairs(
         for consumer_scope in consumer_scopes
         if scope_overlaps(provider_scope, consumer_scope)
     ]
+
+
+_TYPE_ALIASES = {
+    "int": "integer",
+    "float": "number",
+    "str": "string",
+    "bool": "boolean",
+    "dict": "object",
+    "list": "array",
+    "none": "null",
+}
+
+
+def _type_tokens(parameter_type: str) -> tuple[str, ...]:
+    tokens = []
+    for raw in parameter_type.split("|"):
+        token = raw.strip().lower()
+        token = _TYPE_ALIASES.get(token, token)
+        if token:
+            tokens.append(token)
+    return tuple(tokens)
+
+
+def _scalar_equal(left: Any, right: Any) -> bool:
+    if isinstance(left, bool) != isinstance(right, bool):
+        return False
+    return bool(left == right)
+
+
+def _enum_subset(provider: ParameterSpec, consumer: ParameterSpec) -> bool:
+    if not provider.enum:
+        return True
+    if not consumer.enum:
+        return False
+    return all(
+        any(_scalar_equal(candidate, allowed) for allowed in provider.enum)
+        for candidate in consumer.enum
+    )
+
+
+def _assignable_type(provider_type: str, consumer_type: str) -> bool:
+    if provider_type == consumer_type:
+        return True
+    # A number parameter accepts integer input, but not vice versa.
+    return provider_type == "number" and consumer_type == "integer"
+
+
+def _types_compatible(provider: ParameterSpec, consumer: ParameterSpec) -> bool:
+    provider_tokens = tuple(token for token in _type_tokens(provider.type) if token != "null")
+    consumer_tokens = tuple(token for token in _type_tokens(consumer.type) if token != "null")
+    if not provider_tokens or not consumer_tokens:
+        return False
+    if "any" in provider_tokens:
+        return True
+    if "any" in consumer_tokens:
+        return False
+    return all(
+        any(_assignable_type(provider_type, consumer_type) for provider_type in provider_tokens)
+        for consumer_type in consumer_tokens
+    )
+
+
+def _parameter_payload(parameter: ParameterSpec | None) -> dict[str, Any] | None:
+    return parameter.to_dict() if parameter is not None else None
+
+
+def _parameter_contract_mismatch(pair: MatchedMessagePair) -> Finding | None:
+    provider_message = pair.provider_message
+    consumer_message = pair.consumer_message
+    provider_parameters = {parameter.name: parameter for parameter in provider_message.parameters}
+    consumer_parameters = {parameter.name: parameter for parameter in consumer_message.parameters}
+    issues: list[dict[str, Any]] = []
+    for name in sorted(provider_parameters.keys() | consumer_parameters.keys()):
+        provider = provider_parameters.get(name)
+        consumer = consumer_parameters.get(name)
+        if provider is None:
+            issues.append(
+                {
+                    "parameter": name,
+                    "reason": "provider does not declare a parameter the consumer declares",
+                    "provider": None,
+                    "consumer": _parameter_payload(consumer),
+                }
+            )
+            continue
+        if consumer is None:
+            issues.append(
+                {
+                    "parameter": name,
+                    "reason": "consumer does not declare a parameter the provider declares",
+                    "provider": _parameter_payload(provider),
+                    "consumer": None,
+                }
+            )
+            continue
+        if provider.required != consumer.required:
+            issues.append(
+                {
+                    "parameter": name,
+                    "reason": "required flag differs",
+                    "provider": _parameter_payload(provider),
+                    "consumer": _parameter_payload(consumer),
+                }
+            )
+        consumer_nullable = consumer.nullable or "null" in _type_tokens(consumer.type)
+        provider_nullable = provider.nullable or "null" in _type_tokens(provider.type)
+        if consumer_nullable and not provider_nullable:
+            issues.append(
+                {
+                    "parameter": name,
+                    "reason": "consumer may send null but provider is not nullable",
+                    "provider": _parameter_payload(provider),
+                    "consumer": _parameter_payload(consumer),
+                }
+            )
+        if not _types_compatible(provider, consumer):
+            issues.append(
+                {
+                    "parameter": name,
+                    "reason": (
+                        f"incompatible types: provider={provider.type!r}, "
+                        f"consumer={consumer.type!r}"
+                    ),
+                    "provider": _parameter_payload(provider),
+                    "consumer": _parameter_payload(consumer),
+                }
+            )
+        if not _enum_subset(provider, consumer):
+            issues.append(
+                {
+                    "parameter": name,
+                    "reason": "consumer enum is not a subset of provider enum",
+                    "provider": _parameter_payload(provider),
+                    "consumer": _parameter_payload(consumer),
+                }
+            )
+
+    if not issues:
+        return None
+
+    provider_indices = {
+        parameter.name: index for index, parameter in enumerate(provider_message.parameters)
+    }
+    consumer_indices = {
+        parameter.name: index for index, parameter in enumerate(consumer_message.parameters)
+    }
+    locations: list[Location] = []
+    for issue in issues:
+        name = issue["parameter"]
+        if name in provider_indices:
+            locations.append(
+                Location(
+                    "provider",
+                    f"{provider_message.source_path}/parameters/{provider_indices[name]}",
+                )
+            )
+        if name in consumer_indices:
+            locations.append(
+                Location(
+                    "consumer",
+                    f"{consumer_message.source_path}/parameters/{consumer_indices[name]}",
+                )
+            )
+    unique_locations = tuple(dict.fromkeys(locations))
+    summary = "; ".join(f"{issue['parameter']}: {issue['reason']}" for issue in issues[:3])
+    if len(issues) > 3:
+        summary += f"; +{len(issues) - 3} more"
+    return Finding(
+        rule="parameter_contract_mismatch",
+        severity=SEVERITY_ERROR,
+        semantic_key=pair.semantic_key,
+        message=(f"parameter contract mismatch on {pair.semantic_key!r}: {summary}"),
+        locations=unique_locations,
+        details={"issues": issues},
+    )
 
 
 def _idempotency_conflict(pair: MatchedMessagePair) -> Finding | None:
@@ -225,6 +401,7 @@ def _timeout_assumption_conflict(pair: MatchedMessagePair) -> Finding | None:
 
 _CHECKERS: dict[str, Callable[[MatchedMessagePair], Finding | None]] = {
     "idempotency_conflict": _idempotency_conflict,
+    "parameter_contract_mismatch": _parameter_contract_mismatch,
     "side_effect_overlap": _side_effect_overlap,
     "failure_semantics_mismatch": _failure_semantics_mismatch,
     "timeout_assumption_conflict": _timeout_assumption_conflict,
@@ -248,6 +425,28 @@ RULES: tuple[RuleSpec, ...] = (
             "consumer.idempotent. Any difference is an error."
         ),
         example=("provider idempotent=true vs consumer idempotent=false -> idempotency_conflict"),
+    ),
+    RuleSpec(
+        rule_id="parameter_contract_mismatch",
+        title="Parameter contract mismatch",
+        severity=SEVERITY_ERROR,
+        summary=(
+            "Provider and consumer disagree about parameter presence, required "
+            "status, nullability, type or enum values."
+        ),
+        rationale=(
+            "A handshake that routes calls with the wrong argument shape fails "
+            "at runtime; static parameter compatibility catches it before "
+            "connection."
+        ),
+        detection=(
+            "Compare ParameterSpec entries by name. Report required/nullability "
+            "differences, missing parameters, incompatible types (integer vs "
+            "string, unsafe number-to-integer, non-subset enums)."
+        ),
+        example=(
+            "provider order_id: integer vs consumer order_id: string -> parameter_contract_mismatch"
+        ),
     ),
     RuleSpec(
         rule_id="side_effect_overlap",
@@ -347,7 +546,8 @@ RULES: tuple[RuleSpec, ...] = (
         detection=(
             "If either side of a condition pair contains unsupported arithmetic, "
             "chained comparisons, present() calls or other constructs outside "
-            "the solver, emit a warning and list it in unverified_conditions."
+            "the solver, report it in unverified_conditions. It is an error by "
+            "default (CI gate) and a warning when --no-fail-on-unverified is set."
         ),
         example=(
             "provider (price * quantity) <= budget vs consumer "
@@ -420,11 +620,14 @@ def evaluate_rules(
     match: MatchResult,
     *,
     strict_unmatched: bool = True,
+    fail_on_unverified: bool = True,
 ) -> tuple[Finding, ...]:
     """Run all rules, then structural and coverage findings.
 
     ``strict_unmatched`` defaults to ``True``: any declared message without a
     counterpart is an error.  A matched set of zero is always an error.
+    ``fail_on_unverified`` defaults to ``True``: a formal-coverage gap is an
+    error for CI gating; pass ``False`` to keep it as a warning.
     """
 
     findings: list[Finding] = []
@@ -477,7 +680,7 @@ def evaluate_rules(
                 findings.append(
                     Finding(
                         rule="unverified_condition",
-                        severity=SEVERITY_WARNING,
+                        severity=(SEVERITY_ERROR if fail_on_unverified else SEVERITY_WARNING),
                         semantic_key=unverified.semantic_key,
                         message=(
                             f"condition not formally verified "

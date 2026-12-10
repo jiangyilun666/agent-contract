@@ -8,6 +8,8 @@ and the handler is never invoked.  Every decision is recorded as an OTel span.
 
 from __future__ import annotations
 
+import queue
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, TypeVar
@@ -60,6 +62,37 @@ class RuntimeViolation(Exception):
             "declared_side_effects": self.declared_side_effects,
             "observed_side_effects": self.observed_side_effects,
             "traceparent": self.traceparent,
+        }
+
+
+class HandlerTimeoutError(RuntimeViolation, TimeoutError):
+    """Raised when a provider handler exceeds its declared time budget."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        semantic_key: str,
+        timeout_seconds: int,
+        failure_semantics: str,
+        traceparent: str | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            semantic_key=semantic_key,
+            code="timeout",
+            traceparent=traceparent,
+        )
+        self.timeout_seconds = timeout_seconds
+        self.failure_semantics = failure_semantics
+        self.retryable = failure_semantics == "retryable"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            **super().to_dict(),
+            "timeout_seconds": self.timeout_seconds,
+            "failure_semantics": self.failure_semantics,
+            "retryable": self.retryable,
         }
 
 
@@ -126,11 +159,17 @@ class ContractGuard:
         tracer: Tracer | None = None,
         service_name: str = "agent-contract",
         side_effects_extractor: Callable[[Any], str | None] | None = None,
+        request_id_key: str = "request_id",
+        idempotency_cache_size: int = 1024,
     ) -> None:
         self.provider = provider
         self.consumer = consumer
         self.tracer = tracer or Tracer(service_name=service_name)
         self.side_effects_extractor = side_effects_extractor
+        self.request_id_key = request_id_key
+        self.idempotency_cache_size = max(0, idempotency_cache_size)
+        self._idempotency_cache: dict[tuple[str, str], Any] = {}
+        self.cache_hits = 0
         self._provider_messages = {message.semantic_key: message for message in provider.provides}
         self._consumer_keys = (
             {message.semantic_key for message in consumer.consumes}
@@ -357,6 +396,91 @@ class ContractGuard:
         finally:
             self.tracer.end_span(span)
 
+    def _request_id(self, payload: Mapping[str, Any]) -> str | None:
+        value = payload.get(self.request_id_key)
+        if isinstance(value, str) and value:
+            return value
+        return None
+
+    def _remember(self, key: tuple[str, str], result: Any) -> None:
+        if self.idempotency_cache_size == 0:
+            return
+        if len(self._idempotency_cache) >= self.idempotency_cache_size:
+            oldest = next(iter(self._idempotency_cache))
+            self._idempotency_cache.pop(oldest, None)
+        self._idempotency_cache[key] = result
+
+    def clear_idempotency_cache(self) -> None:
+        """Drop cached idempotent responses."""
+
+        self._idempotency_cache.clear()
+
+    def _execute_with_timeout(
+        self,
+        message: MessageSpec,
+        handler: Callable[[Mapping[str, Any]], _T],
+        payload: Mapping[str, Any],
+    ) -> _T:
+        timeout = message.timing.expected_max_seconds
+        if timeout is None:
+            return handler(payload)
+
+        span = self.tracer.start_span(
+            "agent_contract.runtime.handler",
+            kind="server",
+            attributes={
+                "contract.name": self.provider.name,
+                "semantic_key": message.semantic_key,
+                "handler.timeout_seconds": timeout,
+            },
+        )
+        results: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=1)
+
+        def run_handler() -> None:
+            try:
+                results.put(("ok", handler(payload)))
+            except BaseException as error:
+                results.put(("error", error))
+
+        thread = threading.Thread(
+            target=run_handler,
+            name=f"contract-handler-{message.semantic_key}",
+            daemon=True,
+        )
+        thread.start()
+        thread.join(timeout)
+        try:
+            if thread.is_alive():
+                span.set_status("ERROR", "handler timed out")
+                span.add_event(
+                    "runtime.timeout",
+                    {
+                        "semantic_key": message.semantic_key,
+                        "timeout_seconds": timeout,
+                        "failure_semantics": message.failure_semantics,
+                    },
+                )
+                raise HandlerTimeoutError(
+                    f"handler timed out after {timeout}s for "
+                    f"{message.semantic_key!r} "
+                    f"(failure_semantics={message.failure_semantics})",
+                    semantic_key=message.semantic_key,
+                    timeout_seconds=timeout,
+                    failure_semantics=message.failure_semantics,
+                    traceparent=span.traceparent,
+                )
+            try:
+                outcome, value = results.get_nowait()
+            except queue.Empty as error:
+                raise RuntimeError("handler produced no result") from error
+            if outcome == "error":
+                span.set_status("ERROR", str(value))
+                raise value
+            span.set_status("OK")
+            return value
+        finally:
+            self.tracer.end_span(span)
+
     def wrap(
         self, handler: Callable[[Mapping[str, Any]], _T], semantic_key: str
     ) -> Callable[[Mapping[str, Any]], _T]:
@@ -364,8 +488,22 @@ class ContractGuard:
 
         def guarded(payload: Mapping[str, Any]) -> _T:
             self.guard_request(semantic_key, payload)
-            result = handler(payload)
+            request_id = self._request_id(payload)
+            cache_key = (semantic_key, request_id) if request_id is not None else None
+            if cache_key is not None and cache_key in self._idempotency_cache:
+                self.cache_hits += 1
+                return self._idempotency_cache[cache_key]
+            message = self._message_for(semantic_key)
+            if message is None:
+                raise RuntimeViolation(
+                    f"provider {self.provider.name!r} does not provide {semantic_key!r}",
+                    semantic_key=semantic_key,
+                    code="unknown_operation",
+                )
+            result = self._execute_with_timeout(message, handler, payload)
             self.guard_response(semantic_key, result)
+            if cache_key is not None:
+                self._remember(cache_key, result)
             return result
 
         return guarded
@@ -375,5 +513,6 @@ __all__ = [
     "ContractGuard",
     "GuardDecision",
     "GuardResponseDecision",
+    "HandlerTimeoutError",
     "RuntimeViolation",
 ]

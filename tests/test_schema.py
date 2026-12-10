@@ -352,6 +352,7 @@ def test_message_description_and_parameters_round_trip() -> None:
             "required": True,
             "nullable": False,
             "description": "Order id",
+            "enum": ["A", "B"],
         },
         {"name": "dry_run"},
     ]
@@ -366,6 +367,7 @@ def test_message_description_and_parameters_round_trip() -> None:
     ]
     assert message.parameters[0].type == "string"
     assert message.parameters[0].required is True
+    assert message.parameters[0].enum == ("A", "B")
     assert message.parameters[1].type == "any"
     assert message.parameters[1].required is False
 
@@ -395,6 +397,22 @@ def test_parameter_validation_errors() -> None:
     assert pointers["/messages/0/parameters/2/nullable"] == "type"
     assert pointers["/messages/0/parameters/2/description"] == "type"
     assert pointers["/messages/0/parameters/2/unknown"] == "unknown_field"
+
+
+def test_parameter_enum_must_be_an_array_of_scalars() -> None:
+    document = valid_document()
+    document["messages"][0]["parameters"] = [
+        {"name": "mode", "enum": "fast"},
+    ]
+    _, issues = parse(document)
+    assert codes_by_pointer(issues)["/messages/0/parameters/0/enum"] == "type"
+
+    document = valid_document()
+    document["messages"][0]["parameters"] = [
+        {"name": "mode", "enum": ["fast", ["nested"]]},
+    ]
+    _, issues = parse(document)
+    assert codes_by_pointer(issues)["/messages/0/parameters/0/enum/1"] == "type"
 
 
 def test_parameters_must_be_an_array_or_null() -> None:

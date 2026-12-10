@@ -70,6 +70,7 @@ class ParameterSpec:
     required: bool = False
     nullable: bool = False
     description: str = ""
+    enum: tuple[Any, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -78,6 +79,7 @@ class ParameterSpec:
             "required": self.required,
             "nullable": self.nullable,
             "description": self.description,
+            "enum": list(self.enum),
         }
 
 

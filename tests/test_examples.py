@@ -89,4 +89,7 @@ def test_unverified_example_reports_coverage_gap() -> None:
         "unverified_condition",
         "unverified_condition",
     ]
-    assert all(finding.severity == "warning" for finding in findings)
+    assert all(finding.severity == "error" for finding in findings)
+
+    warnings = evaluate_rules(provider.contract, consumer.contract, match, fail_on_unverified=False)
+    assert all(finding.severity == "warning" for finding in warnings)

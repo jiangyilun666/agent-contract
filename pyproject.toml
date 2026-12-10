@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-contract"
-version = "4.0.0"
-description = "Agent Interop Trust Standard: MCP adapter, formal semantics, runtime guard, OTel traces."
+version = "4.1.0"
+description = "Agent Semantic Middleware: static contract validation, MCP adaptation, formal semantics, runtime guards and OTel traces."
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [{ name = "agent-contract contributors" }]

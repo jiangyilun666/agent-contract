@@ -228,7 +228,7 @@ def test_version_flag(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as excinfo:
         main(["--version"])
     assert excinfo.value.code == EXIT_OK
-    assert "agent-contract 4.0.0" in capsys.readouterr().out
+    assert "agent-contract 4.1.0" in capsys.readouterr().out
 
 
 def test_python_m_entry_point(
@@ -559,11 +559,34 @@ def test_zero_matched_is_always_incompatible(
     capsys.readouterr()
 
 
-def test_unverified_example_cli(capsys: pytest.CaptureFixture[str]) -> None:
-    assert main(["check", UNVERIFIED_PROVIDER, UNVERIFIED_CONSUMER, "--json"]) == EXIT_OK
+def test_unverified_example_cli_is_ci_gating(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["check", UNVERIFIED_PROVIDER, UNVERIFIED_CONSUMER, "--json"]) == EXIT_INCOMPATIBLE
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "incompatible"
+    assert payload["exit_code"] == EXIT_INCOMPATIBLE
+    assert len(payload["unverified_conditions"]) == 2
+    assert [error["rule"] for error in payload["errors"]] == [
+        "unverified_condition",
+        "unverified_condition",
+    ]
+    assert payload["warnings"] == []
+
+    assert (
+        main(
+            [
+                "check",
+                UNVERIFIED_PROVIDER,
+                UNVERIFIED_CONSUMER,
+                "--no-fail-on-unverified",
+                "--json",
+            ]
+        )
+        == EXIT_OK
+    )
     payload = json.loads(capsys.readouterr().out)
     assert payload["status"] == "compatible"
-    assert len(payload["unverified_conditions"]) == 2
     assert [warning["rule"] for warning in payload["warnings"]] == [
         "unverified_condition",
         "unverified_condition",

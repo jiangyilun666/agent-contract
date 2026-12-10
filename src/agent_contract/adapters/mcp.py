@@ -482,6 +482,22 @@ def _parse_parameters(input_schema: Any, tool_pointer: str) -> tuple[ParameterSp
                 code="type",
                 pointer=f"{pointer}/description",
             )
+        enum_raw = property_schema.get("enum", [])
+        if not isinstance(enum_raw, list):
+            raise MCPAdapterError(
+                f"parameter {name!r} enum must be an array",
+                code="type",
+                pointer=f"{pointer}/enum",
+            )
+        enum_values: list[Any] = []
+        for enum_index, item in enumerate(enum_raw):
+            if not isinstance(item, (str, int, float, bool)) and item is not None:
+                raise MCPAdapterError(
+                    f"parameter {name!r} enum values must be scalars",
+                    code="type",
+                    pointer=f"{pointer}/enum/{enum_index}",
+                )
+            enum_values.append(item)
         parameters.append(
             ParameterSpec(
                 name=name,
@@ -489,6 +505,7 @@ def _parse_parameters(input_schema: Any, tool_pointer: str) -> tuple[ParameterSp
                 required=name in required,
                 nullable=nullable,
                 description=description,
+                enum=tuple(enum_values),
             )
         )
     return tuple(parameters)
