@@ -693,7 +693,7 @@ $ python -m mypy src
 
 Current verification:
 
-- **319 tests**, **97.36%** statement + branch coverage of `agent_contract`
+- **319 tests**, **97.32%** statement + branch coverage of `agent_contract`
 - `ruff check .` clean
 - `mypy src` clean (16 source files)
 - Demo exits: conflict `1`, compatible `0`, type_error `2`, logical `1`,

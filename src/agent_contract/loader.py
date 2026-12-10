@@ -79,25 +79,41 @@ def _has_surrogate(text: str) -> bool:
 
 
 def _find_surrogate(value: Any, pointer: str = "") -> str | None:
-    """Locate the first string that cannot be encoded as UTF-8."""
+    """Locate the first string that cannot be encoded as UTF-8 (iterative)."""
 
-    if isinstance(value, str):
-        return pointer if _has_surrogate(value) else None
-    if isinstance(value, list):
-        for index, item in enumerate(value):
-            found = _find_surrogate(item, f"{pointer}/{index}")
-            if found is not None:
-                return found
-        return None
-    if isinstance(value, dict):
-        for key, item in value.items():
-            key_pointer = f"{pointer}/{_pointer_token(key)}"
-            if _has_surrogate(key):
-                return key_pointer
-            found = _find_surrogate(item, key_pointer)
-            if found is not None:
-                return found
+    stack: list[tuple[str, Any]] = [(pointer, value)]
+    while stack:
+        current_pointer, current = stack.pop()
+        if isinstance(current, str):
+            if _has_surrogate(current):
+                return current_pointer
+            continue
+        if isinstance(current, list):
+            for index in range(len(current) - 1, -1, -1):
+                stack.append((f"{current_pointer}/{index}", current[index]))
+            continue
+        if isinstance(current, dict):
+            for key, item in reversed(list(current.items())):
+                key_pointer = f"{current_pointer}/{_pointer_token(key)}"
+                if _has_surrogate(key):
+                    return key_pointer
+                stack.append((key_pointer, item))
     return None
+
+
+def _json_depth(value: Any) -> int:
+    """Iterative maximum container depth, independent of Python's parser."""
+
+    maximum = 0
+    stack: list[tuple[int, Any]] = [(0, value)]
+    while stack:
+        depth, current = stack.pop()
+        maximum = max(maximum, depth)
+        if isinstance(current, dict):
+            stack.extend((depth + 1, item) for item in current.values())
+        elif isinstance(current, list):
+            stack.extend((depth + 1, item) for item in current)
+    return maximum
 
 
 def read_json(path: str | os.PathLike[str]) -> Any:
@@ -153,6 +169,13 @@ def read_json(path: str | os.PathLike[str]) -> Any:
             code="parse",
             source_ref=source_ref,
         ) from exc
+
+    if _json_depth(document) > 128:
+        raise LoadError(
+            f"invalid JSON in '{source_ref}': nesting is too deep",
+            code="parse",
+            source_ref=source_ref,
+        )
 
     surrogate_pointer = _find_surrogate(document)
     if surrogate_pointer is not None:
