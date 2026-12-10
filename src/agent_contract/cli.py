@@ -98,6 +98,18 @@ def build_parser() -> argparse.ArgumentParser:
     check_parser.add_argument(
         "--trace-out", metavar="<path>", help="write the OTLP/JSON trace to a file"
     )
+    check_parser.add_argument(
+        "--strict-unmatched",
+        action="store_true",
+        default=True,
+        help="treat any unmatched declared message as an error (default: enabled)",
+    )
+    check_parser.add_argument(
+        "--no-strict-unmatched",
+        action="store_false",
+        dest="strict_unmatched",
+        help="downgrade unmatched messages to warnings (zero matches still fails)",
+    )
 
     explain_parser = subparsers.add_parser(
         "explain",
@@ -240,7 +252,12 @@ def _run_check(args: argparse.Namespace) -> int:
             )
         else:
             match = match_contracts(contracts["provider"], contracts["consumer"])
-            findings = evaluate_rules(contracts["provider"], contracts["consumer"], match)
+            findings = evaluate_rules(
+                contracts["provider"],
+                contracts["consumer"],
+                match,
+                strict_unmatched=args.strict_unmatched,
+            )
             report = build_check_report(match, findings, args.provider, args.consumer)
 
         span.set_attribute("check.status", report["status"])

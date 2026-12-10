@@ -20,17 +20,29 @@ from .expressions import (
     EvaluationError,
     ExpressionError,
     SafeExpression,
+    UndefinedFieldError,
     safe_eval,
     safe_eval_bool,
 )
 from .formal import (
+    ConditionAnalysis,
     Contradiction,
+    FormalAnalysis,
     LogicalContradictionError,
+    UnverifiedCondition,
+    analyze_conditions,
     assert_consistent,
     conditions_contradict,
     find_contradictions,
+    find_formal_analysis,
+    find_unverified_conditions,
 )
-from .interceptor import ContractGuard, GuardDecision, RuntimeViolation
+from .interceptor import (
+    ContractGuard,
+    GuardDecision,
+    GuardResponseDecision,
+    RuntimeViolation,
+)
 from .loader import LoadedContract, LoadError, load_contract, read_json
 from .matching import MatchResult, match_contracts
 from .model import (
@@ -61,19 +73,22 @@ from .scopes import (
     selectors_overlap,
 )
 
-__version__ = "3.0.0"
+__version__ = "4.0.0"
 
 __all__ = [
     "RULES",
     "SCHEMA_VERSION",
     "UNDEFINED",
     "AgentContract",
+    "ConditionAnalysis",
     "ContractGuard",
     "Contradiction",
     "EvaluationError",
     "ExpressionError",
     "Finding",
+    "FormalAnalysis",
     "GuardDecision",
+    "GuardResponseDecision",
     "LoadError",
     "LoadedContract",
     "Location",
@@ -95,8 +110,11 @@ __all__ = [
     "TimingAssumption",
     "TraceContext",
     "Tracer",
+    "UndefinedFieldError",
+    "UnverifiedCondition",
     "__version__",
     "adapt_mcp_document",
+    "analyze_conditions",
     "assert_consistent",
     "canonical_digest",
     "conditions_contradict",
@@ -104,6 +122,8 @@ __all__ = [
     "evaluate_rules",
     "explain_rule",
     "find_contradictions",
+    "find_formal_analysis",
+    "find_unverified_conditions",
     "load_contract",
     "load_mcp_contract",
     "match_contracts",

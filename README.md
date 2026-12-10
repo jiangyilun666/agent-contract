@@ -1,37 +1,50 @@
 # Agent 互操作信任标准 (Agent Interop Trust Standard)
 
-**agent-contract V3** is a zero-runtime-dependency trust layer for agent-to-agent
+**agent-contract V4** is a zero-runtime-dependency trust layer for agent-to-agent
 interoperability. It turns "our tool names look similar" into an explicit,
 machine-checkable handshake:
 
 1. **Protocol interoperability** — adapts MCP tool definitions directly.
-2. **Formal semantics** — evaluates safe pre/postcondition expressions and
-   proves logical contradictions.
-3. **Runtime enforcement** — `ContractGuard` blocks requests that violate the
-   provider's contract.
+2. **Formal semantics** — evaluates safe pre/postcondition expressions, proves
+   logical contradictions, and reports every condition it could not verify.
+3. **Runtime enforcement** — `ContractGuard` blocks requests that violate
+   preconditions and rejects responses that violate postconditions or declared
+   side effects.
 4. **Observability** — every static check and runtime decision emits a
    W3C Trace Context / OTLP-compatible trace.
 
 The project keeps the V1 principles: pure Python standard library, JSON
-contracts, deterministic reports and JSON Pointers on every finding.
+contracts, deterministic reports and JSON Pointers on every finding. V4 makes
+the trust boundary **fail-closed by default**.
 
 - **Package:** `agent_contract`
 - **CLI:** `agent-contract`
-- **Version:** `3.0.0`
+- **Version:** `4.0.0`
+- **License:** Apache-2.0
 - **Wire schema:** `0.1` (extended, backward compatible)
 - **Python:** 3.10+
 - **Runtime dependencies:** none
 
+## V4 P0 hardening
+
+| Failure mode | V4 behaviour |
+| --- | --- |
+| Zero matched messages returned `COMPATIBLE` | `no_matched_messages` is an **error**; exit `1`. |
+| Unmatched methods were warnings | `--strict-unmatched` is **on by default**; every unmatched declaration is an error. `--no-strict-unmatched` restores warning-only behaviour. |
+| Solver silently skipped arithmetic | Unsupported conditions are reported as `unverified_condition` **warnings** and listed in `unverified_conditions`; never a silent green. |
+| Missing payload fields could satisfy `not x` | Missing fields now raise `UndefinedFieldError` and are **blocked**. Use explicit `present(x)` to check presence. |
+| Guard only checked provider preconditions | `wrap()` now also validates **postconditions** and **observed side effects** after the handler. |
+
 ## What changed from V1
 
-| V1 | V3 |
-| --- | --- |
-| Hand-written JSON only | Hand-written JSON **plus MCP tool definitions** |
-| `preconditions`/`postconditions` were prose strings | They are **safe AST expressions** validated at schema time |
-| Only string-prefix scope checks | **Resource selector algebra** with `*` / `**` wildcards |
-| Four static rules | Four static rules **plus `logical_contradiction`** |
-| Offline CLI only | CLI **plus runtime `ContractGuard`** |
-| No traces | **W3C traceparent + OTLP/JSON export** for checks and guards |
+| V1 | V3 | V4 |
+| --- | --- | --- |
+| Hand-written JSON only | JSON **plus MCP tool definitions** | Same, stricter MCP validation |
+| Conditions were prose strings | Safe AST expressions | Fail-closed on missing fields, explicit `present()` |
+| String-prefix scope checks | Resource selector algebra | Same |
+| Four static rules | Five rules | Seven rules incl. zero-match and coverage-gap reporting |
+| Offline CLI only | Runtime `ContractGuard` (preconditions) | Request + response guard, side-effect enforcement |
+| No traces | W3C/OTLP traces | Same |
 
 ## Hard boundaries
 
@@ -59,14 +72,17 @@ flowchart LR
   LOAD --> CONTRACT
 
   CONTRACT --> MATCH[matching.py]
-  MATCH --> RULES[rules.py<br/>idempotency / side effects /<br/>failure / timeout]
-  MATCH --> FORMAL[formal.py<br/>DNF + domain solver]
+  MATCH --> RULES[rules.py<br/>idempotency / side effects /<br/>failure / timeout / zero-match]
+  MATCH --> FORMAL[formal.py<br/>DNF + domain solver<br/>unverified coverage]
   RULES --> REPORT[report.py]
   FORMAL --> REPORT
 
   CONTRACT --> GUARD[interceptor.py<br/>ContractGuard]
   PAYLOAD[request payload] --> GUARD
   GUARD -->|preconditions hold| HANDLER[provider handler]
+  HANDLER --> RESPONSE[response payload]
+  RESPONSE --> GUARD
+  GUARD -->|postconditions + side effects hold| RESULT[return result]
   GUARD -->|violation| BLOCK[RuntimeViolation]
 
   CLICHECK[CLI check / validate] --> TRACE[observability.py<br/>W3C traceparent + OTLP]
@@ -81,7 +97,8 @@ MCP document ──> MCP adapter ──┐
                               ├──> AgentContract ──> match ──> static rules
 contract JSON ──> loader/schema┘                          └──> formal verifier
                                                                     │
-request payload ──> ContractGuard ──> preconditions ──> handler / RuntimeViolation
+request payload ──> ContractGuard ──> preconditions ──> handler
+                                      response ──> postconditions + side effects
                          │
                          └──> Tracer (traceparent, OTLP/JSON)
 ```
@@ -91,7 +108,7 @@ request payload ──> ContractGuard ──> preconditions ──> handler / Ru
 ```console
 $ python -m pip install -e .
 $ agent-contract --version
-agent-contract 3.0.0
+agent-contract 4.0.0
 ```
 
 Without installing:
@@ -105,6 +122,7 @@ Core commands:
 ```console
 $ agent-contract validate examples/compatible/provider.json
 $ agent-contract check examples/compatible/provider.json examples/compatible/consumer.json
+$ agent-contract check examples/unverified/provider.json examples/unverified/consumer.json
 $ agent-contract check examples/logical_conflict/provider.json examples/logical_conflict/consumer.json
 $ agent-contract adapt-mcp examples/mcp/weather-server.json
 $ agent-contract explain logical_contradiction
@@ -197,7 +215,7 @@ result: OK (exit 0)
 `--emit-contract` prints the adapted internal contract JSON. `--direction
 consume` is used when adapting a client's view of another server's tools.
 
-## Contract schema (V3)
+## Contract schema (V4)
 
 Top level is unchanged: `schema_version`, `name`, `version`, optional
 `description`, `messages`; unknown fields are rejected unless prefixed `x-`.
@@ -223,7 +241,7 @@ Message fields now include:
 
 ### Resource selector algebra
 
-V3 no longer calls `startswith` on scope strings. Each scope is parsed into a
+Since V3, the checker no longer calls `startswith` on scope strings. Each scope is parsed into a
 `ResourceSelector` by `agent_contract.scopes`:
 
 - `order` selects `order` and all descendants (`order.item`, `order.item.x`).
@@ -261,6 +279,7 @@ user.role is not None
 not (retry_count >= 3)
 (price * quantity) <= budget
 items[0].sku == "A"
+present(order.cancelled) and not order.cancelled
 ```
 
 Security rules:
@@ -270,20 +289,27 @@ Security rules:
 | Source length | 512 characters |
 | AST nodes | 200 |
 | Nesting depth | 24 |
-| Allowed nodes | constants, names, attributes, subscripts, lists/tuples, arithmetic (`+ - * / %`), unary `+ - not`, boolean `and/or`, comparisons, `in/not in`, `is/is not` |
-| Rejected | calls, lambdas, imports, comprehensions, f-strings, dict/set literals, slices, dunder names, private attributes (`x._y`), bytes/complex/non-finite constants |
+| Allowed nodes | constants, names, attributes, subscripts, lists/tuples, arithmetic (`+ - * / %`), unary `+ - not`, boolean `and/or`, comparisons, `in/not in`, `is/is not`, and the single call form `present(<field>)` |
+| Rejected | all other calls, lambdas, imports, comprehensions, f-strings, dict/set literals, slices, dunder names, private attributes (`x._y`), bytes/complex/non-finite constants |
 
-Missing payload fields resolve to `UNDEFINED`; comparisons with `UNDEFINED` are
-false, so a missing required field cannot satisfy a positive comparison.
+Missing payload fields **fail closed**. Reading an absent field raises
+`UndefinedFieldError`; the guard maps this to a `missing_field` violation and
+blocks the request. This is true for negation as well: `not order.cancelled`
+is blocked when `order` is absent, not silently true.
+
+Use `present(x)` to make optionality explicit. It is the only allowed function
+call, returns false for a missing field, and returns true for a field whose
+value is `null`:
+
+```python
+present(order.cancelled) and not order.cancelled
+not present(order.cancelled) or not order.cancelled
+```
+
 `is None` only matches an explicit `null`; `is not None` is false for a missing
 field. Booleans and integers are distinct JSON values: `True == 1` is false,
 and `1 in [True]` is false, consistently in both the runtime evaluator and the
 formal solver.
-
-**Caveat:** negation is fail-open for omitted fields. A precondition such as
-`not order.cancelled` evaluates to true when `order.cancelled` is absent. Write
-positive conditions when omission must be rejected, or add an explicit
-presence check such as `order.cancelled is not None`.
 
 Invalid expressions are schema errors (`code: "expression"`) with a JSON
 Pointer, so a bad precondition can never reach the runtime guard.
@@ -314,21 +340,48 @@ consumer promises: order.status == 'paid'
 => logical_contradiction
 ```
 
-The checker is **sound, not complete**: unsupported constructs (e.g. arithmetic
-inside a comparison) are skipped rather than guessed. It reports only
-contradictions it can prove.
+The checker is **sound, not complete**, and it is honest about the gap.
+Unsupported constructs (arithmetic inside a comparison, `present()`, chained
+comparisons, branch-cap overflow) are never silently treated as compatible:
+
+- a `unverified_condition` **warning** is emitted with a JSON Pointer;
+- the `check --json` report contains an explicit
+  `unverified_conditions` array;
+- human output prints an `unverified conditions: N` section.
+
+Example:
+
+```text
+provider precondition:  price * quantity <= budget
+consumer postcondition: price * quantity > 999999
+
+unverified conditions: 2
+  - provider preconditions: price * quantity <= budget
+  - consumer postconditions: price * quantity > 999999
+result: COMPATIBLE (0 error(s), 2 warning(s), exit 0)
+```
+
+The result remains exit `0` because the condition is a warning, not a proven
+error, but it is impossible to mistake this for a complete verification.
 
 Library API:
 
 ```python
 from agent_contract.formal import (
+    analyze_conditions,
     assert_consistent,
     find_contradictions,
+    find_formal_analysis,
+    find_unverified_conditions,
     conditions_contradict,
     LogicalContradictionError,
 )
 
 conditions_contradict("status == 'A'", "status == 'B'")  # True
+analyze_conditions("price * quantity <= budget", "x == 1").status
+# 'unsupported'
+analysis = find_formal_analysis(provider, consumer, match)
+analysis.contradictions, analysis.unverified
 ```
 
 `assert_consistent(provider, consumer, match)` raises
@@ -337,23 +390,39 @@ the same records as `logical_contradiction` error findings and exits `1`.
 
 ## Runtime enforcement
 
-`ContractGuard` is provider-side middleware. It looks up the message by
-`semantic_key`, evaluates every precondition against the request payload, and
-raises `RuntimeViolation` before the handler runs.
+`ContractGuard` is provider-side middleware. `wrap()` enforces the full
+request/response contract:
+
+1. preconditions against the request payload (before the handler);
+2. handler execution;
+3. postconditions against the response payload;
+4. observed side effects against the declared `side_effects`.
+
+A violation raises `RuntimeViolation`; response violations are raised after the
+handler has run, so the caller never receives a non-compliant response.
 
 ```python
 from agent_contract.interceptor import ContractGuard, RuntimeViolation
 
-guard = ContractGuard(provider_contract)
+guard = ContractGuard(
+    provider_contract,
+    # optional: teach the guard what the handler actually did
+    side_effects_extractor=lambda result: result.get("observed_side_effects"),
+)
 guarded = guard.wrap(handler, "order.create")
 
 try:
     guarded({"order": {"status": "pending"}})
 except RuntimeViolation as violation:
-    print(violation.code)  # precondition_failed
-    print(violation.expression)  # order.status == 'pending'
+    print(violation.code)  # missing_field / postcondition_failed / ...
+    print(violation.expression)  # offending condition, when applicable
     print(violation.traceparent)  # W3C context for propagation
 ```
+
+If the handler returns a mapping with an `observed_side_effects` (or
+`side_effects`) key, the guard uses it even without a custom extractor. This is
+a convention; arbitrary Python handlers must report their observed effect
+explicitly.
 
 Violation codes:
 
@@ -361,11 +430,17 @@ Violation codes:
 | --- | --- |
 | `unknown_operation` | Provider does not expose the semantic key. |
 | `consumer_mismatch` | Optional consumer does not declare the key. |
-| `payload_not_object` | Payload is not a mapping. |
-| `precondition_failed` | Condition false, missing field, or evaluation error. |
+| `payload_not_object` | Request payload is not a mapping. |
+| `missing_field` | A condition read a field absent from request/response. |
+| `precondition_failed` | Precondition false or evaluation error. |
+| `postcondition_failed` | Response postcondition false or evaluation error. |
+| `invalid_response` | Postconditions exist but response is not a mapping. |
+| `side_effect_mismatch` | Declared and observed side effects differ. |
+| `invalid_side_effects` | Observed effect is not `none/read/write/append`. |
 
-Every guard call produces a span named `agent_contract.runtime.guard`
-(`kind=server`), with `runtime.violation` events on failure.
+Every guard call produces spans named `agent_contract.runtime.guard` and
+`agent_contract.runtime.guard_response` (`kind=server`), with
+`runtime.violation` events on failure.
 
 ## Observability
 
@@ -382,7 +457,7 @@ and exports OTLP/JSON:
   "resourceSpans": [{
     "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "agent-contract"}}]},
     "scopeSpans": [{
-      "scope": {"name": "agent_contract", "version": "3.0.0"},
+      "scope": {"name": "agent_contract", "version": "4.0.0"},
       "spans": [{
         "traceId": "...",
         "spanId": "...",
@@ -418,25 +493,44 @@ with tracer.span("downstream.call", kind="client") as span:
 
 ## Compatibility rules
 
-All rules are errors. They run in this order.
+All compatibility findings are errors; coverage gaps are warnings. They run in
+this order.
 
-| # | Rule | Trigger |
-| --- | --- | --- |
-| 1 | `idempotency_conflict` | `provider.idempotent != consumer.idempotent` |
-| 2 | `side_effect_overlap` | One side `read`, other `write`/`append`, selectors intersect |
-| 3 | `failure_semantics_mismatch` | One side `retryable`, other `terminal` |
-| 4 | `timeout_assumption_conflict` | `consumer.expected_max_seconds < provider.min_response_seconds` |
-| 5 | `logical_contradiction` | Proven unsatisfiable condition pair across the handshake |
+| # | Rule | Severity | Trigger |
+| --- | --- | --- | --- |
+| 1 | `idempotency_conflict` | error | `provider.idempotent != consumer.idempotent` |
+| 2 | `side_effect_overlap` | error | One side `read`, other `write`/`append`, selectors intersect |
+| 3 | `failure_semantics_mismatch` | error | One side `retryable`, other `terminal` |
+| 4 | `timeout_assumption_conflict` | error | `consumer.expected_max_seconds < provider.min_response_seconds` |
+| 5 | `no_matched_messages` | error | The matched set is empty; the handshake cannot route any operation |
+| 6 | `unverified_condition` | warning | A condition pair is outside the formal solver |
+| 7 | `logical_contradiction` | error | Proven unsatisfiable condition pair across the handshake |
 
-Unmatched semantic keys are `unmatched_message` warnings and do not fail the
-check (exit `0`). Use `agent-contract explain <rule>` for rationale and
-detection details.
+### Unmatched messages are errors by default
+
+`check --strict-unmatched` is enabled by default. Every declared provider
+`provide` / consumer `consume` message without a counterpart becomes an
+`unmatched_message` **error**, and therefore exit `1`.
+
+`--no-strict-unmatched` downgrades unmatched messages to warnings (exit `0`),
+but **zero matched messages is always an error**, independent of the flag:
+
+```text
+matched messages: 0
+errors:
+  - [error] no_matched_messages: ...
+  - [error] unmatched_message: ...
+result: INCOMPATIBLE (..., exit 1)
+```
+
+Use `agent-contract explain <rule>` for rationale and detection details.
 
 ## CLI reference
 
 ```text
 agent-contract validate <file> [--json] [--trace-out <path>]
 agent-contract check <provider> <consumer> [--json] [--trace-out <path>]
+                       [--strict-unmatched | --no-strict-unmatched]
 agent-contract explain <rule> [--json]
 agent-contract adapt-mcp <file> [--json] [--emit-contract]
                          [--direction provide|consume]
@@ -452,7 +546,8 @@ agent-contract adapt-mcp <file> [--json] [--emit-contract]
 | `1` | — | Error findings | — | — |
 | `2` | Schema/file error | Load/schema error | Unknown rule | MCP/load/schema error |
 
-Argparse usage errors also exit `2`.
+Argparse usage errors also exit `2`. Unmatched messages are errors unless
+`--no-strict-unmatched` is passed; zero matched messages always exits `1`.
 
 ### JSON problem shape
 
@@ -473,7 +568,9 @@ All findings use:
 ```
 
 `schema` and `load` problems use the same shape with `rule: "schema"` /
-`rule: "load"`; `details.code` carries the precise error code. Every report also
+`rule: "load"`; `details.code` carries the precise error code. `check` reports
+also include `unverified_conditions`, an array of
+`{semantic_key, side, phase, expression, pointer, reason}`. Every report also
 contains `tool`, `command`, `schema_version`, `status`, `exit_code`, and (from
 the CLI) `trace`.
 
@@ -485,6 +582,7 @@ the CLI) `trace`.
 | `examples/conflict/` | One message per original rule | `1` |
 | `examples/type_error/` | Invalid boolean type + JSON Pointer | `2` |
 | `examples/logical_conflict/` | Provider precondition vs consumer postcondition contradiction | `1` |
+| `examples/unverified/` | Arithmetic conditions outside the solver; explicit coverage warning | `0` |
 | `examples/mcp/weather-server.json` | MCP server manifest adaptation | `0` |
 
 ## Demo transcript
@@ -526,6 +624,15 @@ $ agent-contract check examples/logical_conflict/provider.json examples/logical_
       at consumer: /messages/0/postconditions/0
 result: INCOMPATIBLE (1 error(s), 0 warning(s), exit 1)
 
+$ agent-contract check examples/unverified/provider.json examples/unverified/consumer.json
+...
+unverified conditions: 2
+  - provider preconditions: price * quantity <= budget (...)
+  - consumer postconditions: price * quantity > 999999 (...)
+warnings:
+  - [warning] unverified_condition: ...
+result: COMPATIBLE (0 error(s), 2 warning(s), exit 0)
+
 $ agent-contract adapt-mcp examples/mcp/weather-server.json
 ADAPTED  examples/mcp/weather-server.json
   contract: weather-mcp@1.2.0
@@ -549,16 +656,22 @@ $ python -m mypy src
 
 Current verification:
 
-- **287 tests**, **98.01%** statement + branch coverage of `agent_contract`
+- **303 tests**, **97.77%** statement + branch coverage of `agent_contract`
 - `ruff check .` clean
 - `mypy src` clean (16 source files)
 - Demo exits: conflict `1`, compatible `0`, type_error `2`, logical `1`,
-  MCP adapt `0`
+  unverified `0` (2 warnings), MCP adapt `0`
+- CI: `.github/workflows/ci.yml` matrix over Python 3.10/3.11/3.12 and
+  Ubuntu/Windows/macOS
 
 ## Project layout
 
 ```text
 agent-contract/
+├── .gitattributes
+├── .gitignore
+├── .github/workflows/ci.yml
+├── LICENSE
 ├── pyproject.toml
 ├── README.md
 ├── examples/
@@ -566,7 +679,8 @@ agent-contract/
 │   ├── conflict/{provider,consumer}.json
 │   ├── logical_conflict/{provider,consumer}.json
 │   ├── mcp/weather-server.json
-│   └── type_error/{provider,consumer}.json
+│   ├── type_error/{provider,consumer}.json
+│   └── unverified/{provider,consumer}.json
 ├── src/agent_contract/
 │   ├── __init__.py
 │   ├── __main__.py
@@ -607,15 +721,21 @@ agent-contract/
 
 - **Safe by construction.** The expression evaluator never calls Python's
   `eval`/`exec`; it walks validated AST nodes and only reads mappings/sequences.
-- **Sound but incomplete formal checker.** Only provable contradictions are
-  reported. Arithmetic inside comparisons and chained comparisons are skipped
-  by the solver (they still evaluate at runtime).
+- **Sound but incomplete formal checker, with explicit coverage.** Only
+  provable contradictions are errors. Arithmetic/chained comparisons and
+  `present()` inside conditions are reported as `unverified_condition`
+  warnings; they are not silently skipped.
 - **Phase-agnostic comparison.** Pre-vs-post contradictions are reported when
   the same variable is constrained incompatibly; temporal semantics are not
   modeled in schema `0.1`.
 - **MCP inference is conservative.** Unknown tools default to mutating,
   non-idempotent, terminal semantics unless annotations or
   `x-mcp-annotations` say otherwise.
+- **Fail-closed runtime.** Missing fields raise `UndefinedFieldError`; use
+  `present(x)` for optional fields. Response postconditions and observed side
+  effects are checked in `wrap()`. A postcondition violation happens after the
+  handler ran, so side effects already performed cannot be automatically rolled
+  back.
 - **Wildcard scopes.** `*` and `**` are selector syntax, not literal resource
   names.
 - **Programmatic contracts bypass schema.** `MessageSpec`/`AgentContract` can be
@@ -625,3 +745,13 @@ agent-contract/
   there is no background exporter or network dependency.
 - **No runtime network bridge.** `ContractGuard` is an in-process middleware;
   the transport remains the agent framework's responsibility.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
+
+## CI
+
+GitHub Actions runs pytest, coverage, ruff lint/format, and mypy on Python
+3.10, 3.11 and 3.12 across Ubuntu, Windows and macOS. See
+[.github/workflows/ci.yml](.github/workflows/ci.yml).

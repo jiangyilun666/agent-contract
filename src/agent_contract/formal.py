@@ -98,6 +98,44 @@ class Contradiction:
         }
 
 
+@dataclass(frozen=True)
+class ConditionAnalysis:
+    """Result of comparing one provider clause with one consumer clause."""
+
+    status: str
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class UnverifiedCondition:
+    """A condition the DNF/domain solver cannot reason about."""
+
+    semantic_key: str
+    side: str
+    phase: str
+    expression: str
+    pointer: str
+    reason: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "semantic_key": self.semantic_key,
+            "side": self.side,
+            "phase": self.phase,
+            "expression": self.expression,
+            "pointer": self.pointer,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class FormalAnalysis:
+    """All proven contradictions plus conditions that were skipped."""
+
+    contradictions: tuple[Contradiction, ...]
+    unverified: tuple[UnverifiedCondition, ...]
+
+
 class LogicalContradictionError(Exception):
     """Raised by :func:`assert_consistent` when conditions cannot both hold."""
 
@@ -275,8 +313,16 @@ def _dnf(node: ast.AST, *, negate: bool = False) -> list[list[Fact]]:
     if isinstance(node, ast.Constant) and isinstance(node.value, bool):
         truth = node.value if not negate else not node.value
         return [[]] if truth else []
-    if isinstance(node, ast.Name):
-        return [[Fact(_operand(node), f"truthy:{str(not negate).lower()}", Operand("const", True))]]
+    if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
+        return [
+            [
+                Fact(
+                    _operand(node),
+                    f"truthy:{str(not negate).lower()}",
+                    Operand("const", True),
+                )
+            ]
+        ]
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
         return _dnf(node.operand, negate=not negate)
     if isinstance(node, ast.BoolOp):
@@ -494,29 +540,70 @@ def conjunction_satisfiable(facts: list[Fact]) -> bool:
     return all(domain.satisfiable() for domain in domains.values())
 
 
-def conditions_contradict(provider_expression: str, consumer_expression: str) -> bool:
-    """Return ``True`` only when the two expressions cannot both hold."""
-
+def _unsupported_reason(expression: str) -> str | None:
     try:
-        provider_dnf = _dnf(SafeExpression.parse(provider_expression).tree.body)
-        consumer_dnf = _dnf(SafeExpression.parse(consumer_expression).tree.body)
-    except (ExpressionError, _Unsupported):
-        return False
+        _dnf(SafeExpression.parse(expression).tree.body)
+    except (ExpressionError, _Unsupported) as error:
+        return f"constraint solver does not support this expression ({error})"
+    return None
+
+
+def analyze_conditions(provider_expression: str, consumer_expression: str) -> ConditionAnalysis:
+    """Classify one provider/consumer clause pair.
+
+    ``status`` is ``contradiction``, ``satisfiable`` or ``unsupported``.
+    Unsupported is reported explicitly; it is never silently treated as
+    compatible.
+    """
+
+    provider_reason = _unsupported_reason(provider_expression)
+    consumer_reason = _unsupported_reason(consumer_expression)
+    if provider_reason is not None or consumer_reason is not None:
+        reasons = [
+            f"provider: {provider_reason}" if provider_reason else "",
+            f"consumer: {consumer_reason}" if consumer_reason else "",
+        ]
+        return ConditionAnalysis(
+            status="unsupported",
+            reason="; ".join(reason for reason in reasons if reason),
+        )
+
+    provider_dnf = _dnf(SafeExpression.parse(provider_expression).tree.body)
+    consumer_dnf = _dnf(SafeExpression.parse(consumer_expression).tree.body)
     if not provider_dnf or not consumer_dnf:
-        return True
+        return ConditionAnalysis(
+            status="contradiction",
+            reason="one side is unsatisfiable",
+        )
     for provider_branch in provider_dnf:
         for consumer_branch in consumer_dnf:
             if conjunction_satisfiable(provider_branch + consumer_branch):
-                return False
-    return True
+                return ConditionAnalysis(status="satisfiable")
+    return ConditionAnalysis(
+        status="contradiction",
+        reason="no branch of either condition can hold together",
+    )
 
 
-def find_contradictions(
+def conditions_contradict(provider_expression: str, consumer_expression: str) -> bool:
+    """Return ``True`` only when the two expressions are provably incompatible.
+
+    Unsupported expressions return ``False`` here for backward compatibility;
+    use :func:`analyze_conditions` / :func:`find_formal_analysis` to see the
+    explicit ``unsupported`` coverage gap.
+    """
+
+    return analyze_conditions(provider_expression, consumer_expression).status == "contradiction"
+
+
+def find_formal_analysis(
     provider: AgentContract, consumer: AgentContract, match: MatchResult
-) -> tuple[Contradiction, ...]:
-    """Find provable logical conflicts for every matched message pair."""
+) -> FormalAnalysis:
+    """Find contradictions and explicitly collect unsupported clause pairs."""
 
     contradictions: list[Contradiction] = []
+    unverified: list[UnverifiedCondition] = []
+    seen_unverified: set[tuple[str, str, str, str]] = set()
     phase_pairs = (
         ("preconditions", "preconditions"),
         ("preconditions", "postconditions"),
@@ -530,28 +617,85 @@ def find_contradictions(
             consumer_conditions = getattr(consumer_message, consumer_phase)
             for provider_index, provider_expression in enumerate(provider_conditions):
                 for consumer_index, consumer_expression in enumerate(consumer_conditions):
-                    if not conditions_contradict(provider_expression, consumer_expression):
-                        continue
-                    contradictions.append(
-                        Contradiction(
-                            semantic_key=pair.semantic_key,
-                            provider_phase=provider_phase,
-                            provider_expression=provider_expression,
-                            provider_pointer=(
-                                f"{provider_message.source_path}/{provider_phase}/{provider_index}"
-                            ),
-                            consumer_phase=consumer_phase,
-                            consumer_expression=consumer_expression,
-                            consumer_pointer=(
-                                f"{consumer_message.source_path}/{consumer_phase}/{consumer_index}"
-                            ),
-                            reason=(
-                                f"provider {provider_phase} and consumer "
-                                f"{consumer_phase} cannot both hold"
-                            ),
+                    analysis = analyze_conditions(provider_expression, consumer_expression)
+                    if analysis.status == "contradiction":
+                        contradictions.append(
+                            Contradiction(
+                                semantic_key=pair.semantic_key,
+                                provider_phase=provider_phase,
+                                provider_expression=provider_expression,
+                                provider_pointer=(
+                                    f"{provider_message.source_path}/"
+                                    f"{provider_phase}/{provider_index}"
+                                ),
+                                consumer_phase=consumer_phase,
+                                consumer_expression=consumer_expression,
+                                consumer_pointer=(
+                                    f"{consumer_message.source_path}/"
+                                    f"{consumer_phase}/{consumer_index}"
+                                ),
+                                reason=(
+                                    f"provider {provider_phase} and consumer "
+                                    f"{consumer_phase} cannot both hold"
+                                ),
+                            )
                         )
+                        continue
+                    if analysis.status != "unsupported":
+                        continue
+                    candidates = (
+                        (
+                            "provider",
+                            provider_phase,
+                            provider_expression,
+                            f"{provider_message.source_path}/{provider_phase}/{provider_index}",
+                            _unsupported_reason(provider_expression),
+                        ),
+                        (
+                            "consumer",
+                            consumer_phase,
+                            consumer_expression,
+                            f"{consumer_message.source_path}/{consumer_phase}/{consumer_index}",
+                            _unsupported_reason(consumer_expression),
+                        ),
                     )
-    return tuple(contradictions)
+                    for side, phase, expression, pointer, reason in candidates:
+                        if reason is None:
+                            continue
+                        key = (side, pointer, reason, pair.semantic_key)
+                        if key in seen_unverified:
+                            continue
+                        seen_unverified.add(key)
+                        unverified.append(
+                            UnverifiedCondition(
+                                semantic_key=pair.semantic_key,
+                                side=side,
+                                phase=phase,
+                                expression=expression,
+                                pointer=pointer,
+                                reason=reason,
+                            )
+                        )
+    return FormalAnalysis(
+        contradictions=tuple(contradictions),
+        unverified=tuple(unverified),
+    )
+
+
+def find_contradictions(
+    provider: AgentContract, consumer: AgentContract, match: MatchResult
+) -> tuple[Contradiction, ...]:
+    """Find provable logical conflicts for every matched message pair."""
+
+    return find_formal_analysis(provider, consumer, match).contradictions
+
+
+def find_unverified_conditions(
+    provider: AgentContract, consumer: AgentContract, match: MatchResult
+) -> tuple[UnverifiedCondition, ...]:
+    """Return conditions that could not be formally compared."""
+
+    return find_formal_analysis(provider, consumer, match).unverified
 
 
 def assert_consistent(provider: AgentContract, consumer: AgentContract, match: MatchResult) -> None:
@@ -569,11 +713,17 @@ def message_conditions(message: MessageSpec, phase: str) -> tuple[str, ...]:
 
 
 __all__ = [
+    "ConditionAnalysis",
     "Contradiction",
+    "FormalAnalysis",
     "LogicalContradictionError",
+    "UnverifiedCondition",
+    "analyze_conditions",
     "assert_consistent",
     "conditions_contradict",
     "conjunction_satisfiable",
     "find_contradictions",
+    "find_formal_analysis",
+    "find_unverified_conditions",
     "message_conditions",
 ]

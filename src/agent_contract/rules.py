@@ -1,8 +1,9 @@
 """The compatibility rule engine.
 
-Rules run in a fixed order (see :data:`RULES`); every rule produces ``error``
-findings.  Unmatched semantic keys are reported as ``warning`` findings, which
-do not make a connection incompatible.
+Rules run in a fixed order (see :data:`RULES`).  Compatibility rules are
+errors; formal-coverage gaps are warnings.  By default, unmatched semantic
+keys are errors (strict fail-closed handshake), and an empty intersection is
+always an error.
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from .formal import find_contradictions
+from .formal import find_formal_analysis
 from .matching import MatchResult
 from .model import (
     SEVERITY_ERROR,
@@ -311,6 +312,49 @@ RULES: tuple[RuleSpec, ...] = (
         ),
     ),
     RuleSpec(
+        rule_id="no_matched_messages",
+        title="No compatible semantic keys",
+        severity=SEVERITY_ERROR,
+        summary=(
+            "The two contracts have no semantic_key in common, so the handshake "
+            "cannot route a single operation."
+        ),
+        rationale=(
+            "A handshake that matches zero methods is not a compatible "
+            "connection; it is two unrelated contracts."
+        ),
+        detection=(
+            "After matching provider provide messages with consumer consume "
+            "messages, report an error when the matched set is empty."
+        ),
+        example=(
+            "provider provides order.create, consumer consumes payment.charge "
+            "-> no_matched_messages"
+        ),
+    ),
+    RuleSpec(
+        rule_id="unverified_condition",
+        title="Condition not formally verified",
+        severity=SEVERITY_WARNING,
+        summary=(
+            "A provider/consumer condition pair uses a construct outside the "
+            "DNF/domain solver, so no contradiction proof is possible."
+        ),
+        rationale=(
+            "Silently treating an unsupported condition as compatible gives a "
+            "false green result. The checker reports the coverage gap."
+        ),
+        detection=(
+            "If either side of a condition pair contains unsupported arithmetic, "
+            "chained comparisons, present() calls or other constructs outside "
+            "the solver, emit a warning and list it in unverified_conditions."
+        ),
+        example=(
+            "provider (price * quantity) <= budget vs consumer "
+            "(price * quantity) > 999999 -> unverified_condition"
+        ),
+    ),
+    RuleSpec(
         rule_id="logical_contradiction",
         title="Unsatisfiable precondition/postcondition pair",
         severity=SEVERITY_ERROR,
@@ -345,10 +389,16 @@ def explain_rule(rule_id: str) -> RuleSpec | None:
     return RULES_BY_ID.get(rule_id)
 
 
-def _unmatched_finding(message: MessageSpec, side: str, contract_name: str) -> Finding:
+def _unmatched_finding(
+    message: MessageSpec,
+    side: str,
+    contract_name: str,
+    *,
+    severity: str,
+) -> Finding:
     return Finding(
         rule="unmatched_message",
-        severity=SEVERITY_WARNING,
+        severity=severity,
         semantic_key=message.semantic_key,
         message=(
             f"{side} message {message.name!r} ({message.semantic_key!r}) has "
@@ -365,14 +415,23 @@ def _unmatched_finding(message: MessageSpec, side: str, contract_name: str) -> F
 
 
 def evaluate_rules(
-    provider: AgentContract, consumer: AgentContract, match: MatchResult
+    provider: AgentContract,
+    consumer: AgentContract,
+    match: MatchResult,
+    *,
+    strict_unmatched: bool = True,
 ) -> tuple[Finding, ...]:
-    """Run every rule in declared order, then append unmatched warnings."""
+    """Run all rules, then structural and coverage findings.
+
+    ``strict_unmatched`` defaults to ``True``: any declared message without a
+    counterpart is an error.  A matched set of zero is always an error.
+    """
 
     findings: list[Finding] = []
+    analysis = find_formal_analysis(provider, consumer, match)
     for spec in RULES:
         if spec.rule_id == "logical_contradiction":
-            for contradiction in find_contradictions(provider, consumer, match):
+            for contradiction in analysis.contradictions:
                 findings.append(
                     Finding(
                         rule="logical_contradiction",
@@ -393,15 +452,67 @@ def evaluate_rules(
                     )
                 )
             continue
+        if spec.rule_id == "no_matched_messages":
+            if not match.pairs:
+                findings.append(
+                    Finding(
+                        rule="no_matched_messages",
+                        severity=SEVERITY_ERROR,
+                        semantic_key=None,
+                        message=(
+                            "provider and consumer have no semantic_key in "
+                            "common; the handshake cannot route any operation"
+                        ),
+                        locations=(),
+                        details={
+                            "provider": provider.name,
+                            "consumer": consumer.name,
+                            "matched_count": 0,
+                        },
+                    )
+                )
+            continue
+        if spec.rule_id == "unverified_condition":
+            for unverified in analysis.unverified:
+                findings.append(
+                    Finding(
+                        rule="unverified_condition",
+                        severity=SEVERITY_WARNING,
+                        semantic_key=unverified.semantic_key,
+                        message=(
+                            f"condition not formally verified "
+                            f"({unverified.side} {unverified.phase}): "
+                            f"{unverified.expression!r} ({unverified.reason})"
+                        ),
+                        locations=(Location(unverified.side, unverified.pointer),),
+                        details=unverified.to_dict(),
+                    )
+                )
+            continue
         checker = _CHECKERS[spec.rule_id]
         for pair in match.pairs:
             finding = checker(pair)
             if finding is not None:
                 findings.append(finding)
 
+    unmatched_severity = SEVERITY_ERROR if strict_unmatched else SEVERITY_WARNING
     for message in match.unmatched_provider:
-        findings.append(_unmatched_finding(message, "provider", provider.name))
+        findings.append(
+            _unmatched_finding(
+                message,
+                "provider",
+                provider.name,
+                severity=unmatched_severity,
+            )
+        )
     for message in match.unmatched_consumer:
-        findings.append(_unmatched_finding(message, "consumer", consumer.name))
+        findings.append(
+            _unmatched_finding(
+                message,
+                "consumer",
+                consumer.name,
+                severity=unmatched_severity,
+            )
+        )
 
     return tuple(findings)

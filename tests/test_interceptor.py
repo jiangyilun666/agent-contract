@@ -169,8 +169,9 @@ def test_intercept_alias_and_decision_serialization() -> None:
 
 def test_guard_missing_field_fails_precondition() -> None:
     guard = ContractGuard(provider_contract())
-    with pytest.raises(RuntimeViolation):
+    with pytest.raises(RuntimeViolation) as excinfo:
         guard.guard_request("order.create", {})
+    assert excinfo.value.code == "missing_field"
 
 
 def test_mcp_required_parameters_are_enforced_with_custom_preconditions() -> None:
@@ -180,5 +181,110 @@ def test_mcp_required_parameters_are_enforced_with_custom_preconditions() -> Non
     guard = ContractGuard(contract)
     with pytest.raises(RuntimeViolation) as excinfo:
         guard.guard_request("alert.create", {"user": {"role": "admin"}})
-    assert excinfo.value.code == "precondition_failed"
+    assert excinfo.value.code == "missing_field"
     assert "city is not None" in str(excinfo.value)
+
+
+def response_contract(postconditions=("order.count == 1",), side_effects="none"):
+    return make_contract(
+        [
+            make_message(
+                "order.create",
+                name="CreateOrder",
+                preconditions=(),
+                postconditions=postconditions,
+                side_effects=side_effects,
+                scopes=("order",) if side_effects in ("write", "append") else (),
+            )
+        ],
+        name="provider",
+    )
+
+
+def test_wrap_validates_postconditions_and_blocks_bad_response() -> None:
+    guard = ContractGuard(response_contract())
+    calls: list[object] = []
+
+    def handler(payload):
+        calls.append(payload)
+        return {"order": {"count": 1}}
+
+    wrapped = guard.wrap(handler, "order.create")
+    assert wrapped({"order": {"status": "pending"}}) == {"order": {"count": 1}}
+    assert len(calls) == 1
+
+    bad = guard.wrap(lambda payload: {"order": {"count": 0}}, "order.create")
+    with pytest.raises(RuntimeViolation) as excinfo:
+        bad({})
+    assert excinfo.value.code == "postcondition_failed"
+    assert "order.count == 1" in str(excinfo.value)
+
+
+def test_postcondition_missing_field_and_non_mapping_are_blocked() -> None:
+    guard = ContractGuard(response_contract())
+    with pytest.raises(RuntimeViolation) as excinfo:
+        guard.guard_response("order.create", {})
+    assert excinfo.value.code == "missing_field"
+
+    with pytest.raises(RuntimeViolation) as excinfo:
+        guard.guard_response("order.create", "not-a-mapping")
+    assert excinfo.value.code == "invalid_response"
+
+
+def test_guard_response_side_effect_mismatch() -> None:
+    guard = ContractGuard(
+        response_contract(postconditions=(), side_effects="read"),
+        side_effects_extractor=lambda result: result.get("observed"),
+    )
+    with pytest.raises(RuntimeViolation) as excinfo:
+        guard.guard_response("order.create", {"observed": "write"})
+    assert excinfo.value.code == "side_effect_mismatch"
+    assert excinfo.value.declared_side_effects == "read"
+    assert excinfo.value.observed_side_effects == "write"
+
+
+def test_guard_response_rejects_invalid_side_effects() -> None:
+    guard = ContractGuard(response_contract(postconditions=(), side_effects="read"))
+    with pytest.raises(RuntimeViolation) as excinfo:
+        guard.guard_response("order.create", {}, observed_side_effects="destroy")
+    assert excinfo.value.code == "invalid_side_effects"
+
+
+def test_guard_response_accepts_matching_side_effects_and_decision() -> None:
+    guard = ContractGuard(response_contract(postconditions=(), side_effects="read"))
+    decision = guard.guard_response("order.create", {}, observed_side_effects="read")
+    assert decision.allowed is True
+    assert decision.observed_side_effects == "read"
+    assert decision.to_dict()["postconditions"] == []
+    assert len(guard.tracer.spans) == 1
+
+
+def test_present_makes_optional_field_intent_explicit() -> None:
+    contract = make_contract(
+        [
+            make_message(
+                "order.create",
+                preconditions=("present(order.cancelled) and not order.cancelled",),
+            )
+        ],
+        name="provider",
+    )
+    guard = ContractGuard(contract)
+    with pytest.raises(RuntimeViolation):
+        guard.guard_request("order.create", {"order": {}})
+    decision = guard.guard_request("order.create", {"order": {"cancelled": False}})
+    assert decision.allowed is True
+
+
+def test_guard_response_reads_observed_side_effects_convention() -> None:
+    guard = ContractGuard(response_contract(postconditions=(), side_effects="read"))
+    with pytest.raises(RuntimeViolation) as excinfo:
+        guard.guard_response("order.create", {"observed_side_effects": "write"})
+    assert excinfo.value.code == "side_effect_mismatch"
+
+
+def test_guard_response_reads_side_effects_convention() -> None:
+    guard = ContractGuard(response_contract(postconditions=(), side_effects="read"))
+    with pytest.raises(RuntimeViolation) as excinfo:
+        guard.guard_response("order.create", {"side_effects": "write"})
+    assert excinfo.value.code == "side_effect_mismatch"

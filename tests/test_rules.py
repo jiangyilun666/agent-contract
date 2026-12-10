@@ -70,13 +70,15 @@ def test_rule_registry_order_and_explanations() -> None:
         "side_effect_overlap",
         "failure_semantics_mismatch",
         "timeout_assumption_conflict",
+        "no_matched_messages",
+        "unverified_condition",
         "logical_contradiction",
     ]
     for rule in RULES:
         explained = explain_rule(rule.rule_id)
         assert explained is rule
         assert explained.to_dict()["id"] == rule.rule_id
-        assert explained.severity == "error"
+        assert explained.severity in ("error", "warning")
 
     assert explain_rule("does_not_exist") is None
 
@@ -263,8 +265,15 @@ def test_unmatched_messages_become_warnings_after_errors() -> None:
         source_ref="consumer.json",
     )
     match = match_contracts(provider, consumer)
-    findings = evaluate_rules(provider, consumer, match)
+    strict_findings = evaluate_rules(provider, consumer, match)
+    assert [finding.rule for finding in strict_findings] == [
+        "idempotency_conflict",
+        "unmatched_message",
+        "unmatched_message",
+    ]
+    assert all(finding.severity == "error" for finding in strict_findings[1:])
 
+    findings = evaluate_rules(provider, consumer, match, strict_unmatched=False)
     assert [finding.rule for finding in findings] == [
         "idempotency_conflict",
         "unmatched_message",

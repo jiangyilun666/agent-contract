@@ -71,6 +71,22 @@ def test_all_example_json_files_exist() -> None:
         "mcp/weather-server.json",
         "type_error/provider.json",
         "type_error/consumer.json",
+        "unverified/provider.json",
+        "unverified/consumer.json",
     }
     found = {path.relative_to(EXAMPLES).as_posix() for path in EXAMPLES.rglob("*.json")}
     assert found == expected
+
+
+def test_unverified_example_reports_coverage_gap() -> None:
+    provider = load_contract(EXAMPLES / "unverified" / "provider.json")
+    consumer = load_contract(EXAMPLES / "unverified" / "consumer.json")
+    assert provider.contract is not None
+    assert consumer.contract is not None
+    match = match_contracts(provider.contract, consumer.contract)
+    findings = evaluate_rules(provider.contract, consumer.contract, match)
+    assert [finding.rule for finding in findings] == [
+        "unverified_condition",
+        "unverified_condition",
+    ]
+    assert all(finding.severity == "warning" for finding in findings)

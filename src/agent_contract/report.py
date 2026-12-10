@@ -154,6 +154,9 @@ def build_check_report(
 
     errors = [finding.to_dict() for finding in findings if finding.severity == "error"]
     warnings = [finding.to_dict() for finding in findings if finding.severity != "error"]
+    unverified_conditions = [
+        finding.details for finding in findings if finding.rule == "unverified_condition"
+    ]
     incompatible = bool(errors)
     return {
         **_base("check"),
@@ -165,6 +168,7 @@ def build_check_report(
         "consumer": contract_summary(match.consumer),
         "matched": _matched_payload(match),
         "unmatched": _unmatched_payload(match),
+        "unverified_conditions": unverified_conditions,
         "errors": errors,
         "warnings": warnings,
     }
@@ -189,6 +193,7 @@ def build_check_error_report(
         "consumer": contract_summary(consumer) if consumer is not None else None,
         "matched": [],
         "unmatched": {"provider": [], "consumer": []},
+        "unverified_conditions": [],
         "errors": list(problems),
         "warnings": [],
     }
@@ -315,6 +320,14 @@ def format_check(report: dict[str, Any]) -> str:
         for side in ("provider", "consumer"):
             for message in report["unmatched"][side]:
                 lines.append(f"  - {side}: {message['semantic_key']} ({message['message']})")
+
+    if report["unverified_conditions"]:
+        lines.append(f"unverified conditions: {len(report['unverified_conditions'])}")
+        for condition in report["unverified_conditions"]:
+            lines.append(
+                f"  - {condition['side']} {condition['phase']}: "
+                f"{condition['expression']} ({condition['reason']})"
+            )
 
     if report["errors"]:
         lines.extend(_format_problems("errors", report["errors"]))

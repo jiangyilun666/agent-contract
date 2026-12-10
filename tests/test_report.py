@@ -95,6 +95,7 @@ def test_check_report_for_compatible_contracts() -> None:
     assert report["exit_code"] == 0
     assert report["errors"] == []
     assert report["warnings"] == []
+    assert report["unverified_conditions"] == []
     assert report["inputs"] == {
         "provider": "provider.json",
         "consumer": "consumer.json",
@@ -137,13 +138,19 @@ def test_check_report_for_conflicting_contracts() -> None:
 
 
 def test_check_report_surfaces_unmatched_warnings_without_failing() -> None:
-    provider = make_contract([make_message("order.create")], name="provider")
+    provider = make_contract(
+        [make_message("order.create"), make_message("order.extra")],
+        name="provider",
+    )
     consumer = make_contract(
-        [make_message("order.other", direction="consume", source_path="/messages/0")],
+        [
+            make_message("order.create", direction="consume"),
+            make_message("order.other", direction="consume"),
+        ],
         name="consumer",
     )
     match = match_contracts(provider, consumer)
-    findings = evaluate_rules(provider, consumer, match)
+    findings = evaluate_rules(provider, consumer, match, strict_unmatched=False)
     report = build_check_report(match, findings, "p.json", "c.json")
 
     assert report["status"] == "compatible"
@@ -155,7 +162,7 @@ def test_check_report_surfaces_unmatched_warnings_without_failing() -> None:
         "unmatched_message",
     ]
     assert report["unmatched"]["provider"] == [
-        {"semantic_key": "order.create", "message": "order_create"}
+        {"semantic_key": "order.extra", "message": "order_extra"}
     ]
     assert report["unmatched"]["consumer"] == [
         {"semantic_key": "order.other", "message": "order_other"}
@@ -203,6 +210,8 @@ def test_explain_report_known_and_unknown_rules() -> None:
         "side_effect_overlap",
         "failure_semantics_mismatch",
         "timeout_assumption_conflict",
+        "no_matched_messages",
+        "unverified_condition",
         "logical_contradiction",
     ]
 
@@ -247,7 +256,7 @@ def test_format_check_includes_unmatched_and_errors() -> None:
     provider = make_contract([make_message("order.create")], name="provider")
     consumer = make_contract([make_message("order.other", direction="consume")], name="consumer")
     match = match_contracts(provider, consumer)
-    findings = evaluate_rules(provider, consumer, match)
+    findings = evaluate_rules(provider, consumer, match, strict_unmatched=False)
     report = build_check_report(match, findings, "p.json", "c.json")
     rendered = format_check(report)
     assert "unmatched messages:" in rendered
@@ -264,3 +273,38 @@ def test_format_explain_human_output() -> None:
     unknown = format_explain(build_explain_report("nope"))
     assert unknown.startswith("unknown rule: nope")
     assert "available rules:" in unknown
+
+
+def test_check_report_lists_unverified_conditions_without_failing() -> None:
+    provider = make_contract(
+        [
+            make_message(
+                "order.create",
+                preconditions=("price * quantity <= budget",),
+            )
+        ],
+        name="provider",
+    )
+    consumer = make_contract(
+        [
+            make_message(
+                "order.create",
+                direction="consume",
+                postconditions=("price * quantity > 999999",),
+            )
+        ],
+        name="consumer",
+    )
+    match = match_contracts(provider, consumer)
+    findings = evaluate_rules(provider, consumer, match)
+    report = build_check_report(match, findings, "p.json", "c.json")
+    assert report["status"] == "compatible"
+    assert report["exit_code"] == 0
+    assert len(report["unverified_conditions"]) == 2
+    assert {item["side"] for item in report["unverified_conditions"]} == {
+        "provider",
+        "consumer",
+    }
+    rendered = format_check(report)
+    assert "unverified conditions: 2" in rendered
+    assert "[warning] unverified_condition" in rendered

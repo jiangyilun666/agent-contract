@@ -1,0 +1,17 @@
+{
+  "schema_version": "0.1",
+  "name": "pricing-service",
+  "version": "1.0.0",
+  "description": "Provider with an arithmetic precondition outside the DNF solver.",
+  "messages": [
+    {
+      "name": "Quote",
+      "semantic_key": "price.quote",
+      "direction": "provide",
+      "idempotent": true,
+      "side_effects": "none",
+      "failure_semantics": "retryable",
+      "preconditions": ["price * quantity <= budget"]
+    }
+  ]
+}

@@ -5,6 +5,7 @@ import ast as _ast
 import pytest
 
 import agent_contract.formal as formal
+import agent_contract.rules as agent_rules
 from agent_contract.formal import (
     Contradiction,
     Fact,
@@ -399,3 +400,46 @@ def test_bool_int_values_are_strictly_separated() -> None:
     assert conditions_contradict("flag == True", "flag == 1") is True
     assert conditions_contradict("x in [1]", "x is True") is True
     assert conditions_contradict("x == True", "x == True") is False
+
+
+def test_arithmetic_conditions_are_reported_as_unverified() -> None:
+    provider, consumer, match = contract_pair(
+        make_message(
+            "order.create",
+            preconditions=("price * quantity <= budget",),
+        ),
+        make_message(
+            "order.create",
+            direction="consume",
+            postconditions=("price * quantity > 999999",),
+        ),
+    )
+    analysis = formal.find_formal_analysis(provider, consumer, match)
+    assert analysis.contradictions == ()
+    assert len(analysis.unverified) == 2
+    assert {item.side for item in analysis.unverified} == {"provider", "consumer"}
+    assert all("constraint solver" in item.reason for item in analysis.unverified)
+    assert conditions_contradict("price * quantity <= budget", "price * quantity > 1") is False
+
+
+def test_analyze_conditions_classifies_coverage_gap() -> None:
+    assert formal.analyze_conditions("x == 1", "x == 1").status == "satisfiable"
+    assert formal.analyze_conditions("x == 1", "x == 2").status == "contradiction"
+    assert formal.analyze_conditions("present(x)", "x == 1").status == "unsupported"
+    assert formal.analyze_conditions("not valid !!", "x == 1").status == "unsupported"
+
+
+def test_unverified_conditions_become_warnings_not_errors() -> None:
+    provider, consumer, match = contract_pair(
+        make_message("order.create", preconditions=("price * quantity <= budget",)),
+        make_message(
+            "order.create",
+            direction="consume",
+            preconditions=("price * quantity > 100",),
+        ),
+    )
+    findings = agent_rules.evaluate_rules(provider, consumer, match)
+    warnings = [finding for finding in findings if finding.rule == "unverified_condition"]
+    assert len(warnings) == 2
+    assert all(finding.severity == "warning" for finding in warnings)
+    assert not any(finding.severity == "error" for finding in findings)

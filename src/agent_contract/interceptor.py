@@ -12,8 +12,13 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
-from .expressions import EvaluationError, ExpressionError, SafeExpression
-from .model import AgentContract, MessageSpec
+from .expressions import (
+    EvaluationError,
+    ExpressionError,
+    SafeExpression,
+    UndefinedFieldError,
+)
+from .model import SIDE_EFFECTS, AgentContract, MessageSpec
 from .observability import Span, Tracer
 
 _T = TypeVar("_T")
@@ -30,6 +35,8 @@ class RuntimeViolation(Exception):
         code: str,
         expression: str | None = None,
         payload_keys: tuple[str, ...] = (),
+        declared_side_effects: str | None = None,
+        observed_side_effects: str | None = None,
         traceparent: str | None = None,
     ) -> None:
         super().__init__(message)
@@ -38,6 +45,8 @@ class RuntimeViolation(Exception):
         self.code = code
         self.expression = expression
         self.payload_keys = payload_keys
+        self.declared_side_effects = declared_side_effects
+        self.observed_side_effects = observed_side_effects
         self.traceparent = traceparent
 
     def to_dict(self) -> dict[str, Any]:
@@ -48,6 +57,8 @@ class RuntimeViolation(Exception):
             "message": self.message,
             "expression": self.expression,
             "payload_keys": list(self.payload_keys),
+            "declared_side_effects": self.declared_side_effects,
+            "observed_side_effects": self.observed_side_effects,
             "traceparent": self.traceparent,
         }
 
@@ -72,8 +83,30 @@ class GuardDecision:
         }
 
 
+@dataclass(frozen=True)
+class GuardResponseDecision:
+    """A successful postcondition/effect validation result."""
+
+    allowed: bool
+    semantic_key: str
+    message_name: str
+    postconditions: tuple[str, ...]
+    observed_side_effects: str | None
+    traceparent: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "allowed": self.allowed,
+            "semantic_key": self.semantic_key,
+            "message_name": self.message_name,
+            "postconditions": list(self.postconditions),
+            "observed_side_effects": self.observed_side_effects,
+            "traceparent": self.traceparent,
+        }
+
+
 class ContractGuard:
-    """Precondition-enforcing middleware for provider contracts.
+    """Precondition- and postcondition-enforcing provider middleware.
 
     Example::
 
@@ -92,10 +125,12 @@ class ContractGuard:
         consumer: AgentContract | None = None,
         tracer: Tracer | None = None,
         service_name: str = "agent-contract",
+        side_effects_extractor: Callable[[Any], str | None] | None = None,
     ) -> None:
         self.provider = provider
         self.consumer = consumer
         self.tracer = tracer or Tracer(service_name=service_name)
+        self.side_effects_extractor = side_effects_extractor
         self._provider_messages = {message.semantic_key: message for message in provider.provides}
         self._consumer_keys = (
             {message.semantic_key for message in consumer.consumes}
@@ -106,9 +141,9 @@ class ContractGuard:
     def _message_for(self, semantic_key: str) -> MessageSpec | None:
         return self._provider_messages.get(semantic_key)
 
-    def _start_span(self, semantic_key: str) -> Span:
+    def _start_span(self, name: str, semantic_key: str) -> Span:
         return self.tracer.start_span(
-            "agent_contract.runtime.guard",
+            name,
             kind="server",
             attributes={
                 "contract.name": self.provider.name,
@@ -126,6 +161,8 @@ class ContractGuard:
         message: str,
         expression: str | None = None,
         payload_keys: tuple[str, ...] = (),
+        declared_side_effects: str | None = None,
+        observed_side_effects: str | None = None,
     ) -> RuntimeViolation:
         span.set_status("ERROR", message)
         span.add_event(
@@ -143,13 +180,15 @@ class ContractGuard:
             code=code,
             expression=expression,
             payload_keys=payload_keys,
+            declared_side_effects=declared_side_effects,
+            observed_side_effects=observed_side_effects,
             traceparent=span.traceparent,
         )
 
     def guard_request(self, semantic_key: str, payload: Mapping[str, Any]) -> GuardDecision:
         """Validate one request payload or raise :class:`RuntimeViolation`."""
 
-        span = self._start_span(semantic_key)
+        span = self._start_span("agent_contract.runtime.guard", semantic_key)
         try:
             message = self._message_for(semantic_key)
             if message is None:
@@ -175,20 +214,24 @@ class ContractGuard:
                     message="request payload must be a mapping",
                 )
 
-            failures: list[tuple[str, str]] = []
+            failures: list[tuple[str, str, str]] = []
             for expression in message.preconditions:
                 try:
                     if not SafeExpression.parse(expression).evaluate_bool(payload):
-                        failures.append((expression, "precondition evaluated to false"))
+                        failures.append(
+                            (expression, "precondition evaluated to false", "precondition_failed")
+                        )
+                except UndefinedFieldError as error:
+                    failures.append((expression, str(error), "missing_field"))
                 except (ExpressionError, EvaluationError) as error:
-                    failures.append((expression, str(error)))
+                    failures.append((expression, str(error), "precondition_failed"))
 
             if failures:
-                expression, reason = failures[0]
+                expression, reason, code = failures[0]
                 raise self._fail(
                     span,
                     semantic_key=semantic_key,
-                    code="precondition_failed",
+                    code=code,
                     message=f"precondition failed on {semantic_key!r}: {expression} ({reason})",
                     expression=expression,
                     payload_keys=tuple(sorted(str(key) for key in payload)),
@@ -210,16 +253,127 @@ class ContractGuard:
     # Common framework-friendly spellings.
     intercept = guard_request
 
+    def guard_response(
+        self,
+        semantic_key: str,
+        result: Any,
+        *,
+        observed_side_effects: str | None = None,
+    ) -> GuardResponseDecision:
+        """Validate a handler result against postconditions and side effects."""
+
+        span = self._start_span("agent_contract.runtime.guard_response", semantic_key)
+        try:
+            message = self._message_for(semantic_key)
+            if message is None:
+                raise self._fail(
+                    span,
+                    semantic_key=semantic_key,
+                    code="unknown_operation",
+                    message=f"provider {self.provider.name!r} does not provide {semantic_key!r}",
+                )
+
+            observed = observed_side_effects
+            if observed is None and self.side_effects_extractor is not None:
+                observed = self.side_effects_extractor(result)
+            if observed is None and isinstance(result, Mapping):
+                for key in ("observed_side_effects", "side_effects"):
+                    candidate = result.get(key)
+                    if isinstance(candidate, str):
+                        observed = candidate
+                        break
+            if observed is not None:
+                if observed not in SIDE_EFFECTS:
+                    raise self._fail(
+                        span,
+                        semantic_key=semantic_key,
+                        code="invalid_side_effects",
+                        message=f"observed side effects {observed!r} is not one of "
+                        f"{', '.join(SIDE_EFFECTS)}",
+                        declared_side_effects=message.side_effects,
+                        observed_side_effects=observed,
+                    )
+                if observed != message.side_effects:
+                    raise self._fail(
+                        span,
+                        semantic_key=semantic_key,
+                        code="side_effect_mismatch",
+                        message=f"declared side_effects={message.side_effects!r} but "
+                        f"observed {observed!r} for {semantic_key!r}",
+                        declared_side_effects=message.side_effects,
+                        observed_side_effects=observed,
+                    )
+
+            if message.postconditions:
+                if not isinstance(result, Mapping):
+                    raise self._fail(
+                        span,
+                        semantic_key=semantic_key,
+                        code="invalid_response",
+                        message="response payload must be a mapping to evaluate postconditions",
+                    )
+                for expression in message.postconditions:
+                    try:
+                        if not SafeExpression.parse(expression).evaluate_bool(result):
+                            raise self._fail(
+                                span,
+                                semantic_key=semantic_key,
+                                code="postcondition_failed",
+                                message=f"postcondition failed on {semantic_key!r}: "
+                                f"{expression} (evaluated to false)",
+                                expression=expression,
+                            )
+                    except UndefinedFieldError as error:
+                        raise self._fail(
+                            span,
+                            semantic_key=semantic_key,
+                            code="missing_field",
+                            message=f"postcondition failed on {semantic_key!r}: "
+                            f"{expression} ({error})",
+                            expression=expression,
+                        ) from error
+                    except (ExpressionError, EvaluationError) as error:
+                        raise self._fail(
+                            span,
+                            semantic_key=semantic_key,
+                            code="postcondition_failed",
+                            message=f"postcondition failed on {semantic_key!r}: "
+                            f"{expression} ({error})",
+                            expression=expression,
+                        ) from error
+
+            span.set_status("OK")
+            span.set_attribute("guard.allowed", True)
+            span.set_attribute("guard.postcondition_count", len(message.postconditions))
+            span.set_attribute("guard.observed_side_effects", observed or "")
+            return GuardResponseDecision(
+                allowed=True,
+                semantic_key=semantic_key,
+                message_name=message.name,
+                postconditions=message.postconditions,
+                observed_side_effects=observed,
+                traceparent=span.traceparent,
+            )
+        finally:
+            self.tracer.end_span(span)
+
     def wrap(
         self, handler: Callable[[Mapping[str, Any]], _T], semantic_key: str
     ) -> Callable[[Mapping[str, Any]], _T]:
-        """Return a handler wrapper that enforces ``semantic_key`` first."""
+        """Enforce preconditions, then postconditions/side effects after handler."""
 
         def guarded(payload: Mapping[str, Any]) -> _T:
             self.guard_request(semantic_key, payload)
-            return handler(payload)
+            result = handler(payload)
+            self.guard_response(semantic_key, result)
+            return result
 
         return guarded
 
 
-__all__ = ["ContractGuard", "GuardDecision", "RuntimeViolation"]
+__all__ = [
+    "ContractGuard",
+    "GuardDecision",
+    "GuardResponseDecision",
+    "RuntimeViolation",
+]

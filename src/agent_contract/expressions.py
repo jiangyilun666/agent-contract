@@ -14,6 +14,11 @@ Supported syntax (all side-effect free)::
     user.role is not None
     not (retry_count >= 3)
     (price * quantity) <= budget
+    present(order.cancelled) and not order.cancelled
+
+Missing fields fail closed: reading an absent field raises
+:class:`UndefinedFieldError`.  Use ``present(x)`` to explicitly check presence;
+``present(x)`` is true for a field that exists even when its value is ``None``.
 """
 
 from __future__ import annotations
@@ -36,6 +41,14 @@ class ExpressionError(ValueError):
 
 class EvaluationError(ValueError):
     """The expression is valid, but evaluating it against a value failed."""
+
+
+class UndefinedFieldError(EvaluationError):
+    """A condition read a field that is not present in the payload."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        super().__init__(f"required field {path!r} is not present")
 
 
 class _Undefined:
@@ -87,6 +100,7 @@ _ALLOWED_NODES: tuple[type[ast.AST], ...] = (
     ast.Subscript,
     ast.List,
     ast.Tuple,
+    ast.Call,
     *_ALLOWED_UNARYOPS,
     *_ALLOWED_BINOPS,
     *_ALLOWED_CMPOPS,
@@ -166,6 +180,17 @@ def _validate(
         _validate_constant(node.value, source)
     if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice):
         raise ExpressionError("slice syntax is not allowed")
+    if isinstance(node, ast.Call):
+        valid_present = (
+            isinstance(node.func, ast.Name)
+            and node.func.id == "present"
+            and len(node.args) == 1
+            and not node.keywords
+        )
+        if not valid_present:
+            raise ExpressionError(
+                "only present(<field>) calls are allowed in this expression language"
+            )
 
     for child in ast.iter_child_nodes(node):
         _validate(child, source, depth=depth + 1, counter=counter)
@@ -199,7 +224,11 @@ class SafeExpression:
 
     @property
     def references(self) -> frozenset[str]:
-        return frozenset(node.id for node in ast.walk(self.tree) if isinstance(node, ast.Name))
+        return frozenset(
+            node.id
+            for node in ast.walk(self.tree)
+            if isinstance(node, ast.Name) and node.id != "present"
+        )
 
     def evaluate(self, bindings: Mapping[str, Any]) -> Any:
         return _Evaluator(bindings).eval(self.tree.body)
@@ -211,16 +240,26 @@ class SafeExpression:
 class _Evaluator:
     def __init__(self, bindings: Mapping[str, Any]) -> None:
         self._bindings = bindings
+        self._allow_missing = 0
+
+    def _missing(self, path: str) -> Any:
+        if self._allow_missing:
+            return UNDEFINED
+        raise UndefinedFieldError(path)
 
     def eval(self, node: ast.AST) -> Any:
         if isinstance(node, ast.Constant):
             return node.value
         if isinstance(node, ast.Name):
-            return self._bindings.get(node.id, UNDEFINED)
+            if node.id in self._bindings:
+                return self._bindings[node.id]
+            return self._missing(node.id)
         if isinstance(node, ast.Attribute):
-            return self._attribute(self.eval(node.value), node.attr)
+            return self._attribute(node)
         if isinstance(node, ast.Subscript):
-            return self._subscript(self.eval(node.value), self.eval(node.slice))
+            return self._subscript(node)
+        if isinstance(node, ast.Call):
+            return self._present(node)
         if isinstance(node, ast.UnaryOp):
             return self._unary(node.op, self.eval(node.operand))
         if isinstance(node, ast.BoolOp):
@@ -235,29 +274,38 @@ class _Evaluator:
             return tuple(self.eval(item) for item in node.elts)
         raise EvaluationError(f"cannot evaluate AST node {type(node).__name__}")
 
-    def _attribute(self, value: Any, name: str) -> Any:
-        if value is UNDEFINED:
-            return UNDEFINED
-        if isinstance(value, Mapping):
-            return value.get(name, UNDEFINED)
-        return UNDEFINED
+    def _present(self, node: ast.Call) -> bool:
+        self._allow_missing += 1
+        try:
+            value = self.eval(node.args[0])
+        finally:
+            self._allow_missing -= 1
+        return value is not UNDEFINED
 
-    def _subscript(self, value: Any, key: Any) -> Any:
-        if value is UNDEFINED or key is UNDEFINED:
-            return UNDEFINED
+    def _attribute(self, node: ast.Attribute) -> Any:
+        value = self.eval(node.value)
+        if isinstance(value, Mapping) and node.attr in value:
+            return value[node.attr]
+        return self._missing(ast.unparse(node))
+
+    def _subscript(self, node: ast.Subscript) -> Any:
+        value = self.eval(node.value)
+        key = self.eval(node.slice)
         if isinstance(value, Mapping):
             try:
-                return value.get(key, UNDEFINED)
+                if key in value:
+                    return value[key]
             except TypeError as error:
                 raise EvaluationError("mapping keys must be hashable") from error
+            return self._missing(ast.unparse(node))
         if isinstance(value, (list, tuple, str)):
             if not isinstance(key, int) or isinstance(key, bool):
                 raise EvaluationError("sequence indexes must be integers")
             try:
                 return value[key]
             except IndexError:
-                return UNDEFINED
-        return UNDEFINED
+                return self._missing(ast.unparse(node))
+        return self._missing(ast.unparse(node))
 
     def _unary(self, operator: ast.unaryop, value: Any) -> Any:
         if isinstance(operator, ast.Not):
@@ -359,6 +407,7 @@ __all__ = [
     "EvaluationError",
     "ExpressionError",
     "SafeExpression",
+    "UndefinedFieldError",
     "safe_eval",
     "safe_eval_bool",
 ]

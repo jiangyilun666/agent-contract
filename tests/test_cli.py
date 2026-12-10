@@ -18,6 +18,8 @@ CONFLICT_CONSUMER = str(ROOT / "examples" / "conflict" / "consumer.json")
 LOGICAL_PROVIDER = str(ROOT / "examples" / "logical_conflict" / "provider.json")
 LOGICAL_CONSUMER = str(ROOT / "examples" / "logical_conflict" / "consumer.json")
 MCP_EXAMPLE = str(ROOT / "examples" / "mcp" / "weather-server.json")
+UNVERIFIED_PROVIDER = str(ROOT / "examples" / "unverified" / "provider.json")
+UNVERIFIED_CONSUMER = str(ROOT / "examples" / "unverified" / "consumer.json")
 TYPE_ERROR_PROVIDER = str(ROOT / "examples" / "type_error" / "provider.json")
 TYPE_ERROR_CONSUMER = str(ROOT / "examples" / "type_error" / "consumer.json")
 
@@ -118,7 +120,15 @@ def test_check_warning_only_still_exits_zero(
                     "side_effects": "write",
                     "side_effect_scopes": ["order"],
                     "failure_semantics": "retryable",
-                }
+                },
+                {
+                    "name": "Extra",
+                    "semantic_key": "order.extra",
+                    "direction": "provide",
+                    "idempotent": True,
+                    "side_effects": "none",
+                    "failure_semantics": "retryable",
+                },
             ],
         },
     )
@@ -131,20 +141,34 @@ def test_check_warning_only_still_exits_zero(
             "version": "1.0.0",
             "messages": [
                 {
+                    "name": "CreateOrder",
+                    "semantic_key": "order.create",
+                    "direction": "consume",
+                    "idempotent": True,
+                    "side_effects": "write",
+                    "side_effect_scopes": ["order"],
+                    "failure_semantics": "retryable",
+                },
+                {
                     "name": "Other",
                     "semantic_key": "order.other",
                     "direction": "consume",
                     "idempotent": True,
                     "side_effects": "none",
                     "failure_semantics": "retryable",
-                }
+                },
             ],
         },
     )
-    assert main(["check", provider_path, consumer_path]) == EXIT_OK
+    assert main(["check", provider_path, consumer_path]) == EXIT_INCOMPATIBLE
+    output = capsys.readouterr().out
+    assert "INCOMPATIBLE" in output
+    assert "unmatched messages:" in output
+    assert "error(s)" in output
+
+    assert main(["check", provider_path, consumer_path, "--no-strict-unmatched"]) == EXIT_OK
     output = capsys.readouterr().out
     assert "COMPATIBLE" in output
-    assert "unmatched messages:" in output
     assert "warning(s)" in output
 
 
@@ -204,7 +228,7 @@ def test_version_flag(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as excinfo:
         main(["--version"])
     assert excinfo.value.code == EXIT_OK
-    assert "agent-contract 3.0.0" in capsys.readouterr().out
+    assert "agent-contract 4.0.0" in capsys.readouterr().out
 
 
 def test_python_m_entry_point(
@@ -480,3 +504,67 @@ def test_safe_print_without_binary_buffer_reraises(
     monkeypatch.setattr(sys, "stdout", AsciiStream())
     with pytest.raises(UnicodeEncodeError):
         _safe_print("emoji \U0001f600")
+
+
+def test_zero_matched_is_always_incompatible(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    provider_path = write_json(
+        tmp_path,
+        "provider-zero.json",
+        {
+            "schema_version": "0.1",
+            "name": "provider",
+            "version": "1.0.0",
+            "messages": [
+                {
+                    "name": "CreateOrder",
+                    "semantic_key": "order.create",
+                    "direction": "provide",
+                    "idempotent": True,
+                    "side_effects": "none",
+                    "failure_semantics": "retryable",
+                }
+            ],
+        },
+    )
+    consumer_path = write_json(
+        tmp_path,
+        "consumer-zero.json",
+        {
+            "schema_version": "0.1",
+            "name": "consumer",
+            "version": "1.0.0",
+            "messages": [
+                {
+                    "name": "Charge",
+                    "semantic_key": "payment.charge",
+                    "direction": "consume",
+                    "idempotent": True,
+                    "side_effects": "none",
+                    "failure_semantics": "retryable",
+                }
+            ],
+        },
+    )
+    assert main(["check", provider_path, consumer_path]) == EXIT_INCOMPATIBLE
+    output = capsys.readouterr().out
+    assert "INCOMPATIBLE" in output
+    assert "no_matched_messages" in output
+    assert "matched messages: 0" in output
+
+    assert (
+        main(["check", provider_path, consumer_path, "--no-strict-unmatched"]) == EXIT_INCOMPATIBLE
+    )
+    capsys.readouterr()
+
+
+def test_unverified_example_cli(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["check", UNVERIFIED_PROVIDER, UNVERIFIED_CONSUMER, "--json"]) == EXIT_OK
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "compatible"
+    assert len(payload["unverified_conditions"]) == 2
+    assert [warning["rule"] for warning in payload["warnings"]] == [
+        "unverified_condition",
+        "unverified_condition",
+    ]
