@@ -26,6 +26,33 @@ gaps into CI failures.
 - **Python:** 3.10+
 - **Runtime dependencies:** none
 
+## Non-goals
+
+- **Not a network protocol or transport.** The guard is in-process middleware;
+  it does not proxy, serialize, or negotiate an RPC session.
+- **Not a payment layer.** It has no accounts, balances, escrow, or settlement.
+- **Not an agent runtime.** It does not schedule models, execute tools, or manage
+  prompts and conversations.
+- **Not a complete MCP implementation.** It adapts tool definitions; it does not
+  implement the MCP server/client lifecycle or transports.
+
+## Limitations
+
+- **The runtime guard is optional.** `ContractGuard` only protects calls routed
+  through it; a caller that invokes the provider handler directly bypasses every
+  precondition, postcondition, timeout, and idempotency check. Enforcement is
+  therefore library-level, not protocol-level.
+- **Formal verification is bounded, not complete.** The solver checks DNF/domain
+  contradictions for supported expressions; complex arithmetic, unbounded
+  values, and unsupported syntax are reported as unverified and fail closed by
+  default rather than proved.
+- **Static checks do not prove business correctness.** Matching and rules use
+  declared names, parameters, scopes, and expressions; they cannot validate the
+  provider's actual implementation or external side effects.
+- **Observability is local.** Traces are W3C `traceparent` plus OTLP-shaped JSON
+  written by the CLI/guard; the project does not ship an OTLP exporter or
+  network collector.
+
 ## V4.1 hardening
 
 | Failure mode | V4.1 behaviour |
