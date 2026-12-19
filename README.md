@@ -1,6 +1,8 @@
 # Agent Semantic Middleware (agent-contract)
 
-**agent-contract V4.1** is a zero-runtime-dependency semantic middleware for agent-to-agent
+**中文说明：[README.zh-CN.md](README.zh-CN.md)**
+
+**agent-contract V1** is a zero-runtime-dependency semantic middleware for agent-to-agent
 interoperability. It turns "our tool names look similar" into an explicit,
 machine-checkable handshake:
 
@@ -13,14 +15,14 @@ machine-checkable handshake:
 4. **Observability** — every static check and runtime decision emits a
    W3C Trace Context / OTLP-compatible trace.
 
-The project keeps the V1 principles: pure Python standard library, JSON
-contracts, deterministic reports and JSON Pointers on every finding. V4.1
-makes the trust boundary **fail-closed by default** and turns formal-coverage
-gaps into CI failures.
+The project is built on the V1 principles: pure Python standard library, JSON
+contracts, deterministic reports and JSON Pointers on every finding. V1 makes
+the trust boundary **fail-closed by default** and turns formal-coverage gaps
+into CI failures.
 
 - **Package:** `agent_contract`
 - **CLI:** `agent-contract`
-- **Version:** `4.1.0`
+- **Version:** `1.0.0`
 - **License:** Apache-2.0
 - **Wire schema:** `0.1` (extended, backward compatible)
 - **Python:** 3.10+
@@ -52,30 +54,6 @@ gaps into CI failures.
 - **Observability is local.** Traces are W3C `traceparent` plus OTLP-shaped JSON
   written by the CLI/guard; the project does not ship an OTLP exporter or
   network collector.
-
-## V4.1 hardening
-
-| Failure mode | V4.1 behaviour |
-| --- | --- |
-| Zero matched messages returned `COMPATIBLE` | `no_matched_messages` is an **error**; exit `1`. |
-| Unmatched methods were warnings | `--strict-unmatched` is **on by default**; every unmatched declaration is an error. `--no-strict-unmatched` restores warning-only behaviour. |
-| Solver silently skipped arithmetic | Unsupported conditions become `unverified_condition` **errors** by default, listed in `unverified_conditions`, and exit `1`. `--no-fail-on-unverified` restores warning-only. |
-| Missing payload fields could satisfy `not x` | Missing fields now raise `UndefinedFieldError` and are **blocked**. Use explicit `present(x)` to check presence. |
-| Guard only checked provider preconditions | `wrap()` now also validates **postconditions** and **observed side effects** after the handler. |
-| Parameters were informational only | `parameter_contract_mismatch` checks required/nullability/type/enum compatibility. |
-| Retries could execute a request twice | Request-id idempotency cache prevents a second handler execution. |
-| Handlers had no time budget | `expected_max_seconds` is enforced; `HandlerTimeoutError` exposes `retryable` from `failure_semantics`. |
-
-## What changed from V1
-
-| V1 | V3 | V4.1 |
-| --- | --- | --- |
-| Hand-written JSON only | JSON **plus MCP tool definitions** | Same, stricter MCP validation |
-| Conditions were prose strings | Safe AST expressions | Fail-closed on missing fields, explicit `present()` |
-| String-prefix scope checks | Resource selector algebra | Same |
-| Four static rules | Five rules | Seven rules incl. zero-match and coverage-gap reporting |
-| Offline CLI only | Runtime `ContractGuard` (preconditions) | Request + response guard, side-effect enforcement |
-| No traces | W3C/OTLP traces | Same |
 
 ## Hard boundaries
 
@@ -139,7 +117,7 @@ request payload ──> ContractGuard ──> preconditions ──> handler
 ```console
 $ python -m pip install -e .
 $ agent-contract --version
-agent-contract 4.1.0
+agent-contract 1.0.0
 ```
 
 Without installing:
@@ -246,7 +224,7 @@ result: OK (exit 0)
 `--emit-contract` prints the adapted internal contract JSON. `--direction
 consume` is used when adapting a client's view of another server's tools.
 
-## Contract schema (V4.1)
+## Contract schema (V1)
 
 Top level is unchanged: `schema_version`, `name`, `version`, optional
 `description`, `messages`; unknown fields are rejected unless prefixed `x-`.
@@ -272,7 +250,7 @@ Message fields now include:
 
 ### Resource selector algebra
 
-Since V3, the checker no longer calls `startswith` on scope strings. Each scope is parsed into a
+The checker does not call `startswith` on scope strings. Each scope is parsed into a
 `ResourceSelector` by `agent_contract.scopes`:
 
 - `order` selects `order` and all descendants (`order.item`, `order.item.x`).
@@ -518,7 +496,7 @@ and exports OTLP/JSON:
   "resourceSpans": [{
     "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "agent-contract"}}]},
     "scopeSpans": [{
-      "scope": {"name": "agent_contract", "version": "4.1.0"},
+      "scope": {"name": "agent_contract", "version": "1.0.0"},
       "spans": [{
         "traceId": "...",
         "spanId": "...",
@@ -737,8 +715,10 @@ agent-contract/
 ├── .gitignore
 ├── .github/workflows/ci.yml
 ├── LICENSE
+├── CHANGELOG.md
 ├── pyproject.toml
 ├── README.md
+├── README.zh-CN.md
 ├── examples/
 │   ├── compatible/{provider,consumer}.json
 │   ├── conflict/{provider,consumer}.json
@@ -789,7 +769,8 @@ agent-contract/
 - **Sound but incomplete formal checker, with explicit coverage.** Only
   provable contradictions are errors. Arithmetic/chained comparisons and
   `present()` inside conditions are reported as `unverified_condition`
-  warnings; they are not silently skipped.
+  errors by default (downgraded to warnings with `--no-fail-on-unverified`);
+  they are not silently skipped.
 - **Phase-agnostic comparison.** Pre-vs-post contradictions are reported when
   the same variable is constrained incompatibly; temporal semantics are not
   modeled in schema `0.1`.

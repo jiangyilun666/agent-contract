@@ -228,7 +228,7 @@ def test_version_flag(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as excinfo:
         main(["--version"])
     assert excinfo.value.code == EXIT_OK
-    assert "agent-contract 4.1.0" in capsys.readouterr().out
+    assert "agent-contract 1.0.0" in capsys.readouterr().out
 
 
 def test_python_m_entry_point(

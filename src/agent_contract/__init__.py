@@ -74,7 +74,7 @@ from .scopes import (
     selectors_overlap,
 )
 
-__version__ = "4.1.0"
+__version__ = "1.0.0"
 
 __all__ = [
     "RULES",
