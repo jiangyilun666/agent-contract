@@ -11,3 +11,7 @@ dist/
 htmlcov/
 .venv/
 .DS_Store
+
+# security scan output / toolchain
+security/out/
+security/.tools/
