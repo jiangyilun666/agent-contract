@@ -1,5 +1,8 @@
 # Agent Semantic Middleware (agent-contract)
 
+[![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/jiangyilun666/agent-contract/badge)](https://scorecard.dev/viewer/?uri=github.com/jiangyilun666/agent-contract)
+
+
 **中文说明：[README.zh-CN.md](README.zh-CN.md)**
 
 **agent-contract V1** is a zero-runtime-dependency semantic middleware for agent-to-agent
