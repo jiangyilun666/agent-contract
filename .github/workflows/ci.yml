@@ -20,6 +20,11 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
         python-version: ["3.10", "3.11", "3.12"]
+        exclude:
+          # macOS 3.10 runners starved for 30+ min in 2026-12; 3.10 is still
+          # covered on Ubuntu + Windows, and 3.11/3.12 cover macOS.
+          - os: macos-latest
+            python-version: "3.10"
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
